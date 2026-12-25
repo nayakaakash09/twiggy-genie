@@ -1,3 +1,6 @@
 node_modules/
 .env
-.twiggy-data/
+.env.*
+!.env.example
+.DS_Store
+coverage/

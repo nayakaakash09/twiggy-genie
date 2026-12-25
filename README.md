@@ -1,6 +1,10 @@
-# Twiggy Genie dataset (v1)
+# Twiggy Genie
 
-India AI Open, Round 2, AI Engineer (Build). Seed your Twiggy Commerce API from these files.
+AI-powered food ordering platform using Model Context Protocol (MCP), featuring a commerce API, authenticated MCP server, and Genie AI web agent.
+
+## Dataset (v1)
+
+India AI Open, Round 2, AI Engineer (Build). Seed the Twiggy Commerce API from these files.
 
 ## Files
 
