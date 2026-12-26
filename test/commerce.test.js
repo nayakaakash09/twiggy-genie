@@ -65,6 +65,7 @@ async function createCommerce(options = {}) {
   const fixture = await createTestDatabase();
   return {
     commerce: new Commerce({ database: fixture.database, restaurants, dishes, ...options }),
+    database: fixture.database,
     close: fixture.close,
   };
 }
@@ -170,8 +171,11 @@ test("order tracking advances through every required lifecycle status", async ()
     const order = await commerce.placeOrder(user, preview.confirmationId, approval.approvalId);
     const expectedStatuses = ["ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 
-    for (const status of expectedStatuses) {
-      await wait(1050);
+    for (const [index, status] of expectedStatuses.entries()) {
+      await fixture.database.collection("orders").updateOne(
+        { _id: order.id },
+        { $set: { createdAt: new Date(Date.now() - ((index + 1) * 1000 + 1)) } },
+      );
       assert.equal((await commerce.getOrder(user, order.id)).status, status);
     }
   } finally {

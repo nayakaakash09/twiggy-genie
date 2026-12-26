@@ -30,6 +30,7 @@ export function createToolHandlers({ catalog, commerce }) {
       const query = filters.q?.trim().toLowerCase() ?? "";
       const city = (filters.city ?? user.city)?.trim().toLowerCase();
       const cuisine = filters.cuisine?.trim().toLowerCase();
+      const excludedAllergens = new Set((filters.exclude_allergens ?? []).map(normalizeAllergen));
       const restaurants = catalog.restaurants.filter((restaurant) => {
         if (city && restaurant.city.toLowerCase() !== city) return false;
         if (cuisine && !restaurant.cuisine.toLowerCase().includes(cuisine)) return false;
@@ -40,7 +41,11 @@ export function createToolHandlers({ catalog, commerce }) {
         const eligibleDishes = (dishesByRestaurant.get(restaurant.id) ?? []).filter((dish) =>
           dishMatchesProfile(dish, user) &&
           (!filters.veg_type || dish.veg_type === filters.veg_type) &&
-          (filters.max_price === undefined || dish.price <= filters.max_price)
+          (!filters.jain_friendly || dish.jain_friendly) &&
+          (filters.max_spice_level === undefined || dish.spice_level <= filters.max_spice_level) &&
+          (filters.min_price === undefined || dish.price >= filters.min_price) &&
+          (filters.max_price === undefined || dish.price <= filters.max_price) &&
+          !dish.allergens.some((allergen) => excludedAllergens.has(normalizeAllergen(allergen)))
         );
         return eligibleDishes.length > 0;
       });
@@ -132,6 +137,7 @@ export function createTwiggyMcpServer({ user, catalog, commerce }) {
     items: z.array(cartItemSchema),
     subtotal: z.number(),
     total: z.number(),
+    overBudget: z.boolean().optional(),
     address: addressSchema,
     etaMinutes: z.number(),
     status: z.enum(["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"]),
@@ -167,8 +173,12 @@ export function createTwiggyMcpServer({ user, catalog, commerce }) {
     cuisine: z.string().optional(),
     min_rating: z.number().min(0).max(5).optional(),
     max_price_band: z.number().int().min(1).max(4).optional(),
+    min_price: z.number().nonnegative().optional(),
     max_price: z.number().nonnegative().optional(),
     veg_type: z.enum(["veg", "egg", "nonveg"]).optional(),
+    jain_friendly: z.boolean().optional(),
+    max_spice_level: z.number().min(0).max(5).optional(),
+    exclude_allergens: z.array(z.string()).optional(),
     open_only: z.boolean().optional(),
   }, z.object({ restaurants: z.array(restaurantSchema) }), handlers.search_restaurants);
 

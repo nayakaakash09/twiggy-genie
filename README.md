@@ -51,7 +51,7 @@ npm run build
 npm start
 ```
 
-Set `GEMINI_API_KEY` in `.env` to enable streamed Genie chat. `GEMINI_MODEL` defaults to `gemini-2.5-flash`; `PORT` defaults to `3000`. MongoDB can be configured with `MONGODB_URI` and `MONGODB_DATABASE`. Never commit `.env` or paste API keys into chat.
+Set `GEMINI_API_KEY` in `.env` to enable streamed Genie chat. Genie uses Google's `@google/genai` SDK with the Interactions API; `GEMINI_MODEL` defaults to `gemini-3.8-flash`, and each Gemini request times out after 25 seconds by default. The SDK's automatic retries are disabled for generation requests so quota and model errors are returned promptly instead of being hidden behind retry delays. Configure `GEMINI_REQUEST_TIMEOUT_MS` from 1000 to 120000 milliseconds if needed; the full agent run is also capped at 75 seconds. Genie sends at most 12 recent history messages, trims each to 1,500 characters, and logs request size and tool-schema size without logging user content. MCP requests time out after 10 seconds, and no more than eight MCP tool executions are made per chat turn. `PORT` defaults to `3000`. MongoDB can be configured with `MONGODB_URI` and `MONGODB_DATABASE`. Restart the API after changing `.env`. Never commit `.env` or paste API keys into chat.
 
 Run tests with:
 

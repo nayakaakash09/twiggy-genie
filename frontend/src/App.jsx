@@ -17,6 +17,18 @@ const api = async (path, token, options = {}) => {
 const json = (value) => JSON.stringify(value);
 const splitAllergens = (value) => value.split(",").map((item) => item.trim()).filter(Boolean);
 const addressText = (address) => typeof address === "string" ? address : address?.label ?? "";
+const savedAddresses = (profile) => {
+  if (Array.isArray(profile.addresses)) return profile.addresses;
+  if (!profile.address) return [];
+  const address = typeof profile.address === "object" ? profile.address : {};
+  return [{
+    id: profile.selectedAddressId ?? "legacy-address-1",
+    label: addressText(profile.address),
+    city: address.city ?? profile.city,
+    ...(address.lat === undefined ? {} : { lat: address.lat }),
+    ...(address.lng === undefined ? {} : { lng: address.lng }),
+  }];
+};
 
 function AuthPanel({ onAuthenticated }) {
   const [mode, setMode] = useState("login");
@@ -134,18 +146,54 @@ function AuthPanel({ onAuthenticated }) {
 function ProfileDialog({ profile, cities, onSave, onClose }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [addresses, setAddresses] = useState(() => savedAddresses(profile));
+  const [selectedAddressId, setSelectedAddressId] = useState(() =>
+    profile.selectedAddressId ?? savedAddresses(profile)[0]?.id ?? "",
+  );
+
+  function updateAddress(addressId, changes) {
+    setAddresses((current) => current.map((address) =>
+      address.id === addressId ? { ...address, ...changes } : address
+    ));
+  }
+
+  function addAddress() {
+    const address = { id: crypto.randomUUID(), label: "", city: profile.city };
+    setAddresses((current) => [...current, address]);
+    setSelectedAddressId(address.id);
+  }
+
+  function removeAddress(addressId) {
+    const remaining = addresses.filter((address) => address.id !== addressId);
+    setAddresses(remaining);
+    if (selectedAddressId === addressId) setSelectedAddressId(remaining[0]?.id ?? "");
+  }
+
   async function submit(event) {
     event.preventDefault();
     setBusy(true);
     setError("");
     const form = new FormData(event.currentTarget);
     try {
+      const nextAddresses = addresses
+        .filter((address) => address.label.trim() && address.city.trim())
+        .map((address) => ({
+          id: address.id,
+          label: address.label.trim(),
+          city: address.city.trim(),
+          ...(address.lat === undefined ? {} : { lat: address.lat }),
+          ...(address.lng === undefined ? {} : { lng: address.lng }),
+        }));
+      const nextSelectedAddressId = nextAddresses.some((address) => address.id === selectedAddressId)
+        ? selectedAddressId
+        : nextAddresses[0]?.id ?? null;
       await onSave({
         city: String(form.get("city")),
         diet: String(form.get("diet")),
         allergens: splitAllergens(String(form.get("allergens") ?? "")),
         budget: String(form.get("budget") ?? "") === "" ? null : Number(form.get("budget")),
-        address: String(form.get("address") ?? "").trim(),
+        addresses: nextAddresses,
+        selectedAddressId: nextSelectedAddressId,
       });
       onClose();
     } catch (saveError) {
@@ -175,7 +223,50 @@ function ProfileDialog({ profile, cities, onSave, onClose }) {
             </label>
             <label className="form-label">Allergens<input className="form-control" name="allergens" defaultValue={profile.allergens?.join(", ")} placeholder="peanut, dairy" /></label>
             <label className="form-label">Default budget (₹)<input className="form-control" name="budget" type="number" min="0" defaultValue={profile.budget ?? ""} /></label>
-            <label className="form-label">Delivery address<input className="form-control" name="address" defaultValue={addressText(profile.address)} /></label>
+            <div className="vstack gap-2">
+              <div className="d-flex align-items-center justify-content-between">
+                <span className="form-label mb-0">Saved delivery addresses</span>
+                <button className="btn btn-sm btn-outline-success" disabled={addresses.length >= 10} onClick={addAddress} type="button">Add address</button>
+              </div>
+              {addresses.map((address) => <div className="border rounded-3 p-2" key={address.id}>
+                <div className="d-flex align-items-start gap-2">
+                  <input
+                    aria-label={`Use ${address.label || "this address"} for delivery`}
+                    checked={selectedAddressId === address.id}
+                    className="form-check-input mt-2"
+                    name="selectedAddress"
+                    onChange={() => setSelectedAddressId(address.id)}
+                    type="radio"
+                  />
+                  <div className="flex-grow-1 vstack gap-2">
+                    <input
+                      aria-label="Address label"
+                      className="form-control form-control-sm"
+                      onChange={(event) => updateAddress(address.id, { label: event.target.value })}
+                      placeholder="Home, office..."
+                      value={address.label}
+                    />
+                    <select
+                      aria-label="Address city"
+                      className="form-select form-select-sm"
+                      onChange={(event) => updateAddress(address.id, { city: event.target.value })}
+                      value={address.city}
+                    >
+                      {[...new Set([address.city, profile.city, ...cities])].filter(Boolean).map((city) =>
+                        <option key={city}>{city}</option>
+                      )}
+                    </select>
+                  </div>
+                  <button
+                    aria-label={`Remove ${address.label || "saved address"}`}
+                    className="btn btn-sm btn-light"
+                    onClick={() => removeAddress(address.id)}
+                    type="button"
+                  >×</button>
+                </div>
+              </div>)}
+              {addresses.length === 0 && <p className="small text-secondary mb-0">Add an address to use it for delivery. Without one, Genie estimates from your city.</p>}
+            </div>
             {error && <div className="alert alert-danger py-2 mb-0" role="alert">{error}</div>}
           </div>
           <div className="modal-footer border-0"><button className="btn btn-genie" disabled={busy} type="submit">Save preferences</button></div>
@@ -194,6 +285,7 @@ function App() {
   const [menu, setMenu] = useState([]);
   const [cart, setCart] = useState({ items: [], total: 0 });
   const [preview, setPreview] = useState(null);
+  const [budgetAccepted, setBudgetAccepted] = useState(false);
   const [order, setOrder] = useState(null);
   const [messages, setMessages] = useState([
     { id: "welcome", role: "assistant", text: "Hi! Tell me what sounds good. I’ll keep your preferences in mind and show you the order before anything is placed." },
@@ -206,6 +298,10 @@ function App() {
     min_rating: "",
     open_only: false,
     city: "",
+    veg_type: "",
+    jain_friendly: false,
+    max_spice_level: "",
+    exclude_allergens: "",
   });
   const [chatInput, setChatInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -295,7 +391,13 @@ function App() {
   async function openMenu(restaurant) {
     setError("");
     try {
-      const result = await request(`/api/restaurants/${restaurant.id}/menu`);
+      const params = new URLSearchParams();
+      for (const key of ["max_price", "max_spice_level", "veg_type", "exclude_allergens"]) {
+        if (filters[key]) params.set(key, filters[key]);
+      }
+      if (filters.jain_friendly) params.set("jain_friendly", "true");
+      const suffix = params.size ? `?${params}` : "";
+      const result = await request(`/api/restaurants/${restaurant.id}/menu${suffix}`);
       setSelectedRestaurant(result.restaurant);
       setMenu(result.items);
     } catch (loadError) {
@@ -310,6 +412,7 @@ function App() {
         body: json({ dishId: dish.id, quantity: 1 }),
       }));
       setPreview(null);
+      setBudgetAccepted(false);
     } catch (cartError) {
       setError(cartError.message);
     }
@@ -322,6 +425,7 @@ function App() {
         : await request(`/api/cart/items/${dishId}`, { method: "PUT", body: json({ quantity }) });
       setCart(next);
       setPreview(null);
+      setBudgetAccepted(false);
     } catch (cartError) {
       setError(cartError.message);
     }
@@ -331,12 +435,15 @@ function App() {
     const updated = await request("/api/profile", { method: "PUT", body: json(changes) });
     setProfile(updated);
     setFilters((current) => ({ ...current, city: updated.city }));
+    setPreview(null);
+    setBudgetAccepted(false);
   }
 
   async function reviewOrder() {
     setError("");
     try {
       setPreview(await request("/api/orders/preview", { method: "POST", body: "{}" }));
+      setBudgetAccepted(false);
     } catch (previewError) {
       setError(previewError.message);
     }
@@ -344,12 +451,20 @@ function App() {
 
   async function confirmOrder() {
     if (!preview) return;
+    if (preview.overBudget && !budgetAccepted) {
+      setError("Please confirm that you accept the order total above your budget.");
+      return;
+    }
     setLoading(true);
     setError("");
     try {
       const approval = await request("/api/orders/approve", {
         method: "POST",
-        body: json({ confirmationId: preview.confirmationId, confirmed: true }),
+        body: json({
+          confirmationId: preview.confirmationId,
+          confirmed: true,
+          budgetAccepted: preview.overBudget && budgetAccepted,
+        }),
       });
       const placed = await request("/api/orders", {
         method: "POST",
@@ -357,6 +472,7 @@ function App() {
       });
       setOrder(placed);
       setPreview(null);
+      setBudgetAccepted(false);
       setCart(await request("/api/cart"));
     } catch (orderError) {
       setError(orderError.message);
@@ -373,9 +489,17 @@ function App() {
     setError("");
     setLoading(true);
     const userMessage = { id: crypto.randomUUID(), role: "user", text };
-    const assistantMessage = { id: crypto.randomUUID(), role: "assistant", text: "", tools: [] };
+    const assistantMessage = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      text: "",
+      tools: [],
+      progress: "Connecting to Genie…",
+    };
     setMessages((current) => [...current, userMessage, assistantMessage]);
     let streamedText = "";
+    let streamCompleted = false;
+    let streamError = "";
     try {
       const response = await fetch("/api/chat/stream", {
         method: "POST",
@@ -386,6 +510,7 @@ function App() {
         const body = await response.json();
         throw new Error(body.error ?? `Chat failed (${response.status})`);
       }
+      if (!response.body) throw new Error("Genie returned an empty response stream.");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -395,7 +520,11 @@ function App() {
         const dataLine = lines.find((line) => line.startsWith("data:"))?.slice(5).trim();
         if (!name || !dataLine) return;
         const data = JSON.parse(dataLine);
-        if (name === "text_delta") {
+        if (name === "progress") {
+          setMessages((current) => current.map((message) =>
+            message.id === assistantMessage.id ? { ...message, progress: data.message } : message
+          ));
+        } else if (name === "text_delta") {
           streamedText += data.text;
           setMessages((current) => current.map((message) =>
             message.id === assistantMessage.id ? { ...message, text: streamedText } : message
@@ -416,11 +545,25 @@ function App() {
           setCart(data);
         } else if (name === "preview") {
           setPreview(data);
+          setBudgetAccepted(false);
         } else if (name === "order") {
           setOrder(data);
           setPreview(null);
+          setBudgetAccepted(false);
+        } else if (name === "done") {
+          streamCompleted = true;
+          if (!streamedText && typeof data.text === "string") {
+            streamedText = data.text;
+            setMessages((current) => current.map((message) =>
+              message.id === assistantMessage.id ? { ...message, text: streamedText } : message
+            ));
+          }
+          setMessages((current) => current.map((message) =>
+            message.id === assistantMessage.id ? { ...message, progress: "" } : message
+          ));
         } else if (name === "error") {
-          setError(data.error);
+          streamError = data.error || "Genie could not complete the request.";
+          setError(streamError);
         }
       };
       while (true) {
@@ -432,14 +575,52 @@ function App() {
         if (done) break;
       }
       if (buffer.trim()) handleEvent(buffer);
-      setHistory((current) => [
-        ...current,
-        { role: "user", text },
-        { role: "model", text: streamedText || "I completed the requested tool action." },
-      ].slice(-30));
+      if (streamError) {
+        const failureText = streamedText
+          ? `${streamedText}\n\nGenie couldn't finish: ${streamError}`
+          : `Genie couldn't complete your request: ${streamError}`;
+        setMessages((current) => current.map((message) =>
+          message.id === assistantMessage.id
+            ? { ...message, text: failureText, progress: "" }
+            : message
+        ));
+      } else if (!streamCompleted) {
+        const incompleteText = streamedText
+          ? `${streamedText}\n\nThe response ended unexpectedly. Please check the result before continuing.`
+          : "Genie’s response ended unexpectedly. Please try again.";
+        setError("Genie’s response ended unexpectedly. Please try again.");
+        setMessages((current) => current.map((message) =>
+          message.id === assistantMessage.id
+            ? { ...message, text: incompleteText, progress: "" }
+            : message
+        ));
+      } else if (!streamedText.trim()) {
+        const emptyText = "Genie completed the request but returned no answer. Please try again.";
+        setError(emptyText);
+        setMessages((current) => current.map((message) =>
+          message.id === assistantMessage.id ? { ...message, text: emptyText, progress: "" } : message
+        ));
+      } else {
+        setHistory((current) => [
+          ...current,
+          { role: "user", text },
+          { role: "model", text: streamedText },
+        ].slice(-12));
+      }
     } catch (chatError) {
       setError(chatError.message);
+      const failureText = streamedText
+        ? `${streamedText}\n\nGenie couldn't finish: ${chatError.message}`
+        : `Genie couldn't complete your request: ${chatError.message}`;
+      setMessages((current) => current.map((message) =>
+        message.id === assistantMessage.id
+          ? { ...message, text: failureText, progress: "" }
+          : message
+      ));
     } finally {
+      setMessages((current) => current.map((message) =>
+        message.id === assistantMessage.id ? { ...message, progress: "" } : message
+      ));
       setLoading(false);
       refreshCart().catch((cartError) => setError(cartError.message));
     }
@@ -496,11 +677,57 @@ function App() {
               </select>
             </label>
           </div>
+          <div className="row g-2 mb-3">
+            <div className="col-4">
+              <label className="small-label">Dish type
+                <select className="form-select form-select-sm" value={filters.veg_type} onChange={(event) => {
+                  const next = { ...filters, veg_type: event.target.value };
+                  setFilters(next);
+                  loadRestaurants(next).catch((e) => setError(e.message));
+                }}>
+                  <option value="">Any</option><option value="veg">Vegetarian</option><option value="egg">Contains egg</option><option value="nonveg">Non-vegetarian</option>
+                </select>
+              </label>
+            </div>
+            <div className="col-4">
+              <label className="small-label">Max spice
+                <select className="form-select form-select-sm" value={filters.max_spice_level} onChange={(event) => {
+                  const next = { ...filters, max_spice_level: event.target.value };
+                  setFilters(next);
+                  loadRestaurants(next).catch((e) => setError(e.message));
+                }}>
+                  <option value="">Any</option><option value="1">Mild</option><option value="2">2 or less</option><option value="3">3 or less</option><option value="4">4 or less</option><option value="5">Any level</option>
+                </select>
+              </label>
+            </div>
+            <div className="col-4 d-flex align-items-end">
+              <label className="d-flex align-items-center gap-2 small mb-1">
+                <input checked={filters.jain_friendly} onChange={(event) => {
+                  const next = { ...filters, jain_friendly: event.target.checked };
+                  setFilters(next);
+                  loadRestaurants(next).catch((e) => setError(e.message));
+                }} type="checkbox" />
+                Jain-friendly
+              </label>
+            </div>
+            <div className="col-12">
+              <label className="small-label">Exclude allergens
+                <input
+                  aria-label="Exclude allergens"
+                  className="form-control form-control-sm"
+                  onBlur={() => loadRestaurants(filters).catch((e) => setError(e.message))}
+                  onChange={(event) => setFilters({ ...filters, exclude_allergens: event.target.value })}
+                  placeholder="peanut, dairy"
+                  value={filters.exclude_allergens}
+                />
+              </label>
+            </div>
+          </div>
           {selectedRestaurant ? (
             <div className="results-scroll">
               <div className="menu-title"><button className="btn btn-sm btn-light" onClick={() => { setSelectedRestaurant(null); setMenu([]); }}>← Back</button><h3 className="mb-0">{selectedRestaurant.name}</h3></div>
               {menu.map((dish) => <article className="dish-row" key={dish.id}>
-                <div><h4>{dish.name}</h4><p>₹{dish.price} · spice {dish.spice_level}/5 · {dish.prep_minutes} min{dish.jain_friendly ? " · Jain friendly" : ""}</p></div>
+                <div><h4>{dish.name}</h4><p>₹{dish.price} · {dish.veg_type} · spice {dish.spice_level}/5 · {dish.prep_minutes} min{dish.jain_friendly ? " · Jain friendly" : ""}</p><p className="small text-secondary mb-0">Allergens: {dish.allergens.length ? dish.allergens.join(", ") : "none listed"}</p></div>
                 <button className="btn btn-sm btn-outline-success" onClick={() => addDish(dish)} aria-label={`Add ${dish.name}`}>+ Add</button>
               </article>)}
               {menu.length === 0 && <p className="empty-state">No dishes match your dietary preferences.</p>}
@@ -509,7 +736,7 @@ function App() {
             <div className="results-scroll">
               {restaurants.map((restaurant) => <article className="restaurant-card" key={restaurant.id}>
                 <div className="restaurant-art">🍲</div>
-                <div className="restaurant-info"><h3>{restaurant.name}</h3><p>{restaurant.cuisine} · {restaurant.city}</p><p className="rating">★ {restaurant.rating} · Price band {restaurant.price_band} · {restaurant.is_open ? "Open now" : "Closed"}</p></div>
+                <div className="restaurant-info"><h3>{restaurant.name}</h3><p>{restaurant.cuisine} · {restaurant.city}</p><p className="rating">★ {restaurant.rating} · Price band {restaurant.price_band} · {restaurant.is_open ? "Open now" : "Closed"} · {restaurant.open_hours}</p><p className="small text-secondary mb-0">{restaurant.description}</p></div>
                 <button className="btn btn-sm btn-outline-success align-self-center" onClick={() => openMenu(restaurant)}>Menu</button>
               </article>)}
               {restaurants.length === 0 && <p className="empty-state">No restaurants found. Try another city or search.</p>}
@@ -530,7 +757,9 @@ function App() {
               </div>)}
               {message.id === "welcome" && <span className="message-time">GENIE</span>}
             </div>)}
-            {loading && <div className="typing-indicator">Genie is thinking…</div>}
+            {loading && <div className="typing-indicator" role="status">
+              {messages.at(-1)?.progress || "Genie is thinking…"}
+            </div>}
           </div>
           <form className="chat-composer" onSubmit={sendMessage}>
             <input className="form-control" aria-label="Message Genie" placeholder="Ask for a dish, make a change…" maxLength={2000} value={chatInput} onChange={(event) => setChatInput(event.target.value)} />
@@ -555,10 +784,21 @@ function App() {
             {cart.overBudget && <p className="budget-warning">This cart is over your ₹{cart.budget} budget.</p>}
             <button className="btn btn-genie w-100" disabled={!cart.items.length} onClick={reviewOrder}>Review order</button>
             {preview && <div className="preview-card">
-              <h3>Order preview</h3><p>{preview.restaurant.name}</p><p>{preview.items.reduce((sum, item) => sum + item.quantity, 0)} items · ETA {preview.etaMinutes} min</p><div className="preview-total"><span>Total</span><strong>₹{preview.total}</strong></div>
+              <h3>Order preview</h3><p>{preview.restaurant.name}</p><p>{preview.items.reduce((sum, item) => sum + item.quantity, 0)} items · ETA {preview.etaMinutes} min</p>
+              <ul className="small ps-3 mb-2">{preview.items.map((item) =>
+                <li key={item.dishId}>{item.quantity} × {item.name} — ₹{item.lineTotal}</li>
+              )}</ul>
+              <div className="preview-total"><span>Total</span><strong>₹{preview.total}</strong></div>
               <p className="small text-secondary">Delivery to {preview.address.label || preview.address.city}</p>
-              <button className="btn btn-success btn-sm w-100 mt-2" disabled={loading} onClick={confirmOrder}>{loading ? "Placing…" : "Confirm and place order"}</button>
-              <button className="btn btn-link btn-sm w-100" onClick={() => setPreview(null)}>Keep editing</button>
+              {preview.overBudget && <div className="budget-warning">
+                <p>This order exceeds your ₹{preview.budget} budget.</p>
+                <label className="d-flex align-items-start gap-2">
+                  <input checked={budgetAccepted} onChange={(event) => setBudgetAccepted(event.target.checked)} type="checkbox" />
+                  I accept the ₹{preview.total} total above my budget.
+                </label>
+              </div>}
+              <button className="btn btn-success btn-sm w-100 mt-2" disabled={loading || (preview.overBudget && !budgetAccepted)} onClick={confirmOrder}>{loading ? "Placing…" : "Confirm and place order"}</button>
+              <button className="btn btn-link btn-sm w-100" onClick={() => { setPreview(null); setBudgetAccepted(false); }}>Keep editing</button>
             </div>}
             <p className="cart-footnote">No order is placed without your confirmation.</p>
           </div>}

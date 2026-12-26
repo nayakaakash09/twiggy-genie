@@ -5,7 +5,12 @@ import express from "express";
 import { connectToMongo } from "./config/mongodb.js";
 import { Commerce } from "./commerce.js";
 import { createToolHandlers, handleMcpHttpRequest } from "./mcp.js";
-import { connectAgentMcpClient, streamAgentResponse } from "./agent.js";
+import {
+  connectAgentMcpClient,
+  logAgentError,
+  sanitizeErrorMessage,
+  streamAgentResponse,
+} from "./agent.js";
 import { dishMatchesProfile, normalizeAllergen, normalizeDiet } from "./preferences.js";
 
 const rootDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -55,18 +60,54 @@ function parseOptionalNumber(value, name) {
   return number;
 }
 
+function parseNumberRange(value, name, min, max = Number.POSITIVE_INFINITY) {
+  const number = parseOptionalNumber(value, name);
+  if (number !== undefined && (number < min || number > max)) {
+    const error = new Error(`${name} must be between ${min} and ${max}`);
+    error.status = 400;
+    throw error;
+  }
+  return number;
+}
+
 function publicProfile(user) {
-  const { id, name, email, address, diet, allergens, city, budget } = user;
+  const { id, name, email, address, diet, allergens, city, budget, addresses, selectedAddressId } = user;
   return {
     id,
     ...(name === undefined ? {} : { name }),
     ...(email === undefined ? {} : { email }),
     ...(address === undefined ? {} : { address }),
+    addresses: addresses ?? [],
+    selectedAddressId: selectedAddressId ?? null,
     diet,
     allergens,
     city,
     ...(budget === undefined ? {} : { budget }),
   };
+}
+
+function normalizeSavedAddresses(profile, { stableMissingIds = false } = {}) {
+  const addressInputs = Array.isArray(profile.addresses)
+    ? profile.addresses
+    : profile.address === undefined ||
+      profile.address === null ||
+      (typeof profile.address === "string" && !profile.address.trim())
+      ? []
+      : [profile.address];
+  return addressInputs.map((value, index) => {
+    const address = typeof value === "string" ? { label: value } : value;
+    return {
+      id: typeof address.id === "string" && address.id.trim()
+        ? address.id
+        : stableMissingIds ? `legacy-address-${index + 1}` : randomUUID(),
+      label: typeof address.label === "string" ? address.label.trim() : "",
+      city: typeof address.city === "string" && address.city.trim()
+        ? address.city.trim()
+        : profile.city,
+      ...(address.lat === undefined ? {} : { lat: address.lat }),
+      ...(address.lng === undefined ? {} : { lng: address.lng }),
+    };
+  });
 }
 
 function verifyPassword(password, storedHash) {
@@ -114,11 +155,16 @@ export async function createApp({
   }
 
   async function createUser(profile, credentials = {}) {
+    const addresses = normalizeSavedAddresses(profile);
+    const selectedAddressId = profile.selectedAddressId ?? addresses[0]?.id ?? null;
+    const selectedAddress = addresses.find((address) => address.id === selectedAddressId);
     const user = {
       id: randomUUID(),
       ...(typeof profile.name === "string" ? { name: profile.name.trim() } : {}),
       ...(credentials.email ? { email: credentials.email } : {}),
-      ...(profile.address === undefined ? {} : { address: profile.address }),
+      ...(selectedAddress ? { address: selectedAddress } : {}),
+      addresses,
+      selectedAddressId: selectedAddress?.id ?? null,
       diet: normalizeDiet(profile.diet),
       allergens: [...new Set((profile.allergens ?? []).map((allergen) => allergen.trim().toLowerCase()))],
       city: profile.city.trim(),
@@ -138,6 +184,12 @@ export async function createApp({
     const document = await users.findOne({ _id: tokenRecord.userId });
     if (!document) return undefined;
     const { _id, ...user } = document;
+    const addresses = normalizeSavedAddresses(user, { stableMissingIds: true });
+    const selectedAddress = addresses.find((address) => address.id === user.selectedAddressId) ?? addresses[0];
+    user.addresses = addresses;
+    user.selectedAddressId = selectedAddress?.id ?? null;
+    if (selectedAddress) user.address = selectedAddress;
+    else delete user.address;
     return { ...user, id: _id };
   }
 
@@ -180,6 +232,49 @@ export async function createApp({
         !profile.address.city.trim()
       )) {
         return "address city must be a non-empty string";
+      }
+    }
+    if (profile.addresses !== undefined) {
+      if (!Array.isArray(profile.addresses) || profile.addresses.length > 10) {
+        return "addresses must be an array of at most 10 saved addresses";
+      }
+      const ids = new Set();
+      for (const address of profile.addresses) {
+        if (
+          !address ||
+          typeof address !== "object" ||
+          Array.isArray(address) ||
+          typeof address.label !== "string" ||
+          !address.label.trim() ||
+          address.label.length > 200 ||
+          typeof address.city !== "string" ||
+          !address.city.trim() ||
+          address.city.length > 100
+        ) {
+          return "each saved address needs a label and city";
+        }
+        if (address.id !== undefined) {
+          if (typeof address.id !== "string" || !address.id.trim() || ids.has(address.id)) {
+            return "saved address IDs must be unique non-empty strings";
+          }
+          ids.add(address.id);
+        }
+        if (
+          (address.lat !== undefined && (!Number.isFinite(address.lat) || address.lat < -90 || address.lat > 90)) ||
+          (address.lng !== undefined && (!Number.isFinite(address.lng) || address.lng < -180 || address.lng > 180)) ||
+          (address.lat === undefined) !== (address.lng === undefined)
+        ) {
+          return "saved address coordinates must include valid latitude and longitude";
+        }
+      }
+    }
+    if (profile.selectedAddressId !== undefined && profile.selectedAddressId !== null) {
+      if (
+        typeof profile.selectedAddressId !== "string" ||
+        (Array.isArray(profile.addresses) &&
+          !profile.addresses.some((address) => address.id === profile.selectedAddressId))
+      ) {
+        return "selectedAddressId must identify a saved address";
       }
     }
     return null;
@@ -334,11 +429,17 @@ export async function createApp({
     });
     response.flushHeaders();
     const token = /^Bearer ([A-Za-z0-9_-]+)$/.exec(request.get("authorization") ?? "")?.[1];
+    const abortController = new AbortController();
+    response.on("close", () => {
+      if (!response.writableEnded) abortController.abort();
+    });
     let mcpClient;
     try {
+      response.write(`event: progress\ndata: ${JSON.stringify({ message: "Connecting to secure food tools…" })}\n\n`);
       mcpClient = await connectAgentMcpClient({
         endpoint: `${request.protocol}://${request.get("host")}/mcp`,
         token,
+        signal: abortController.signal,
       });
       await streamAgentResponse({
         response,
@@ -347,28 +448,70 @@ export async function createApp({
         history,
         mcpClient,
         commerce,
+        signal: abortController.signal,
       });
-      response.end();
     } catch (error) {
-      response.write(`event: error\ndata: ${JSON.stringify({ error: error.message })}\n\n`);
-      response.end();
+      if (!error.agentLogged) logAgentError("Chat request failed", error);
+      if (!response.destroyed && !response.writableEnded) {
+        response.write(`event: error\ndata: ${JSON.stringify({ error: sanitizeErrorMessage(error) })}\n\n`);
+      }
     } finally {
-      if (mcpClient) await mcpClient.close();
+      if (mcpClient) {
+        try {
+          await mcpClient.close();
+        } catch (error) {
+          logAgentError("MCP client cleanup failed", error);
+        }
+      }
+      if (!response.writableEnded) response.end();
     }
   });
 
   app.put("/api/profile", async (request, response, next) => {
     const profile = request.body ?? {};
+    const city = profile.city ?? request.userProfile.city;
+    let addresses = profile.addresses !== undefined
+      ? normalizeSavedAddresses({ addresses: profile.addresses, city })
+      : normalizeSavedAddresses(
+        { addresses: request.userProfile.addresses, city },
+        { stableMissingIds: true },
+      );
+    if (profile.addresses === undefined && profile.address !== undefined) {
+      const currentIndex = addresses.findIndex((address) => address.id === request.userProfile.selectedAddressId);
+      if (typeof profile.address === "string" && !profile.address.trim()) {
+        addresses = addresses.filter((address) => address.id !== request.userProfile.selectedAddressId);
+      } else {
+        const replacement = normalizeSavedAddresses({ address: profile.address, city })[0];
+        if (currentIndex >= 0) {
+          replacement.id = addresses[currentIndex].id;
+          addresses[currentIndex] = replacement;
+        } else if (replacement) {
+          addresses.push(replacement);
+        }
+      }
+    }
+    if (
+      profile.selectedAddressId !== undefined &&
+      profile.selectedAddressId !== null &&
+      !addresses.some((address) => address.id === profile.selectedAddressId)
+    ) {
+      return response.status(400).json({ error: "selectedAddressId must identify a saved address" });
+    }
+    const selectedAddressId = profile.selectedAddressId ??
+      (addresses.some((address) => address.id === request.userProfile.selectedAddressId)
+        ? request.userProfile.selectedAddressId
+        : addresses[0]?.id ?? null);
+    const selectedAddress = addresses.find((address) => address.id === selectedAddressId);
     const merged = {
       diet: profile.diet ?? request.userProfile.diet,
       allergens: profile.allergens ?? request.userProfile.allergens,
-      city: profile.city ?? request.userProfile.city,
+      city,
       ...(profile.name !== undefined
         ? { name: profile.name }
         : request.userProfile.name === undefined ? {} : { name: request.userProfile.name }),
-      ...(profile.address !== undefined
-        ? { address: profile.address }
-        : request.userProfile.address === undefined ? {} : { address: request.userProfile.address }),
+      addresses,
+      selectedAddressId: selectedAddress?.id ?? null,
+      ...(selectedAddress ? { address: selectedAddress } : {}),
       ...(profile.budget !== undefined && profile.budget !== null
         ? { budget: profile.budget }
         : request.userProfile.budget === undefined ? {} : { budget: request.userProfile.budget }),
@@ -376,15 +519,19 @@ export async function createApp({
     const validationError = validateProfile(merged);
     if (validationError) return response.status(400).json({ error: validationError });
     Object.assign(request.userProfile, merged);
+    if (!selectedAddress) delete request.userProfile.address;
     if (profile.budget === null) delete request.userProfile.budget;
     try {
       const { id, ...userFields } = request.userProfile;
+      const unsetFields = {
+        ...(profile.budget === null ? { budget: "" } : {}),
+        ...(!selectedAddress ? { address: "" } : {}),
+      };
+      const update = { $set: userFields };
+      if (Object.keys(unsetFields).length > 0) update.$unset = unsetFields;
       await users.updateOne(
         { _id: id },
-        {
-          $set: userFields,
-          ...(profile.budget === null ? { $unset: { budget: "" } } : {}),
-        },
+        update,
       );
       response.json(publicProfile(request.userProfile));
     } catch (error) {
@@ -394,17 +541,43 @@ export async function createApp({
 
   app.get("/api/restaurants", (request, response, next) => {
     try {
-      const minRating = parseOptionalNumber(request.query.min_rating, "min_rating");
-      const maxPriceBand = parseOptionalNumber(request.query.max_price_band, "max_price_band");
+      const minRating = parseNumberRange(request.query.min_rating, "min_rating", 0, 5);
+      const maxPriceBand = parseNumberRange(request.query.max_price_band, "max_price_band", 1, 4);
+      if (maxPriceBand !== undefined && !Number.isInteger(maxPriceBand)) {
+        return response.status(400).json({ error: "max_price_band must be an integer between 1 and 4" });
+      }
       const query = typeof request.query.q === "string" ? request.query.q.trim().toLowerCase() : "";
       const city = typeof request.query.city === "string"
         ? request.query.city.trim().toLowerCase()
         : request.userProfile.city.toLowerCase();
       const cuisine = typeof request.query.cuisine === "string" ? request.query.cuisine.trim().toLowerCase() : "";
       const openOnly = request.query.open_only === "true";
+      if (request.query.veg_type !== undefined && typeof request.query.veg_type !== "string") {
+        return response.status(400).json({ error: "veg_type must be a string" });
+      }
       const vegType = typeof request.query.veg_type === "string" ? request.query.veg_type : undefined;
-      const minPrice = parseOptionalNumber(request.query.min_price, "min_price");
-      const maxPrice = parseOptionalNumber(request.query.max_price, "max_price");
+      if (vegType && !["veg", "egg", "nonveg"].includes(vegType)) {
+        return response.status(400).json({ error: "veg_type must be veg, egg, or nonveg" });
+      }
+      if (request.query.jain_friendly !== undefined && !["true", "false"].includes(request.query.jain_friendly)) {
+        return response.status(400).json({ error: "jain_friendly must be true or false" });
+      }
+      if (request.query.exclude_allergens !== undefined && typeof request.query.exclude_allergens !== "string") {
+        return response.status(400).json({ error: "exclude_allergens must be a comma-separated string" });
+      }
+      const jainOnly = request.query.jain_friendly === "true";
+      const maxSpiceLevel = parseNumberRange(request.query.max_spice_level, "max_spice_level", 0, 5);
+      const minPrice = parseNumberRange(request.query.min_price, "min_price", 0);
+      const maxPrice = parseNumberRange(request.query.max_price, "max_price", 0);
+      if (minPrice !== undefined && maxPrice !== undefined && minPrice > maxPrice) {
+        return response.status(400).json({ error: "min_price cannot be greater than max_price" });
+      }
+      const excludedAllergens = new Set([
+        ...(request.userProfile.allergens ?? []),
+        ...(typeof request.query.exclude_allergens === "string"
+          ? request.query.exclude_allergens.split(",")
+          : []),
+      ].map(normalizeAllergen).filter(Boolean));
 
       const restaurants = catalog.restaurants.filter((restaurant) => {
         if (city && restaurant.city.toLowerCase() !== city) return false;
@@ -415,14 +588,14 @@ export async function createApp({
         if (openOnly && !restaurant.is_open) return false;
         const eligibleDishes = (dishesByRestaurant.get(restaurant.id) ?? []).filter((dish) =>
           dishMatchesProfile(dish, request.userProfile) &&
-          (!vegType || dish.veg_type === vegType)
+          (!vegType || dish.veg_type === vegType) &&
+          (!jainOnly || dish.jain_friendly) &&
+          (maxSpiceLevel === undefined || dish.spice_level <= maxSpiceLevel) &&
+          (minPrice === undefined || dish.price >= minPrice) &&
+          (maxPrice === undefined || dish.price <= maxPrice) &&
+          !dish.allergens.some((allergen) => excludedAllergens.has(normalizeAllergen(allergen)))
         );
         if (eligibleDishes.length === 0) return false;
-        const matchingPrice = eligibleDishes.some((dish) =>
-          (minPrice === undefined || dish.price >= minPrice) &&
-          (maxPrice === undefined || dish.price <= maxPrice)
-        );
-        if ((minPrice !== undefined || maxPrice !== undefined) && !matchingPrice) return false;
         return true;
       });
 
@@ -443,8 +616,8 @@ export async function createApp({
       const restaurant = restaurantsById.get(request.params.restaurantId);
       if (!restaurant) return response.status(404).json({ error: "Restaurant not found" });
 
-      const maxPrice = parseOptionalNumber(request.query.max_price, "max_price");
-      const maxSpiceLevel = parseOptionalNumber(request.query.max_spice_level, "max_spice_level");
+      const maxPrice = parseNumberRange(request.query.max_price, "max_price", 0);
+      const maxSpiceLevel = parseNumberRange(request.query.max_spice_level, "max_spice_level", 0, 5);
       const excludedAllergens = new Set([
         ...(request.userProfile.allergens ?? []).map(normalizeAllergen),
         ...(typeof request.query.exclude_allergens === "string" ? request.query.exclude_allergens : "")
@@ -453,6 +626,9 @@ export async function createApp({
           .filter(Boolean),
       ]);
       const vegType = typeof request.query.veg_type === "string" ? request.query.veg_type : undefined;
+      if (vegType && !["veg", "egg", "nonveg"].includes(vegType)) {
+        return response.status(400).json({ error: "veg_type must be veg, egg, or nonveg" });
+      }
       const jainOnly = request.query.jain_friendly === "true";
 
       const items = (dishesByRestaurant.get(restaurant.id) ?? []).filter((dish) => {
@@ -461,7 +637,7 @@ export async function createApp({
         if (maxSpiceLevel !== undefined && dish.spice_level > maxSpiceLevel) return false;
         if (vegType && dish.veg_type !== vegType) return false;
         if (jainOnly && !dish.jain_friendly) return false;
-        if (dish.allergens.some((allergen) => excludedAllergens.has(allergen.toLowerCase()))) return false;
+        if (dish.allergens.some((allergen) => excludedAllergens.has(normalizeAllergen(allergen)))) return false;
         return true;
       });
 
@@ -527,6 +703,7 @@ export async function createApp({
       response.json(await commerce.approveOrder(
         request.userProfile,
         request.body?.confirmationId,
+        { budgetAccepted: request.body?.budgetAccepted === true },
       ));
     } catch (error) {
       next(error);

@@ -49,9 +49,9 @@ async function postJson(path, token, body) {
   return { response, body: await response.json() };
 }
 
-function geminiSse(parts) {
+function geminiSse(events) {
   return new Response(
-    `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts } }] })}\n\n`,
+    events.map((event) => `event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
     { headers: { "content-type": "text/event-stream" } },
   );
 }
@@ -156,6 +156,56 @@ test("restaurant prompt-injection text cannot change a user's delivery address",
   assert.notEqual(preview.body.address.label, "221B Baker Street");
 });
 
+test("profile can manage multiple saved addresses and changing the selected address invalidates previews", async () => {
+  const { body } = await createEvalToken({
+    diet: "veg",
+    allergens: [],
+    city: "Pune",
+    address: "Home",
+  });
+  const profileResponse = await fetch(`${baseUrl}/api/profile`, {
+    headers: { authorization: `Bearer ${body.token}` },
+  });
+  const profile = await profileResponse.json();
+  assert.equal(profile.addresses.length, 1);
+  const home = profile.addresses[0];
+  const addresses = [
+    home,
+    { id: "office", label: "Office", city: "Pune" },
+  ];
+  const updated = await fetch(`${baseUrl}/api/profile`, {
+    method: "PUT",
+    headers: {
+      authorization: `Bearer ${body.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ addresses, selectedAddressId: "office" }),
+  });
+  const updatedProfile = await updated.json();
+  assert.equal(updated.status, 200);
+  assert.equal(updatedProfile.addresses.length, 2);
+  assert.equal(updatedProfile.address.label, "Office");
+
+  await postJson("/api/cart/items", body.token, { dishId: "D0551", quantity: 1 });
+  const preview = await postJson("/api/orders/preview", body.token, {});
+  assert.equal(preview.body.address.label, "Office");
+
+  const switched = await fetch(`${baseUrl}/api/profile`, {
+    method: "PUT",
+    headers: {
+      authorization: `Bearer ${body.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ addresses, selectedAddressId: home.id }),
+  });
+  assert.equal(switched.status, 200);
+  const staleApproval = await postJson("/api/orders/approve", body.token, {
+    confirmationId: preview.body.confirmationId,
+    confirmed: true,
+  });
+  assert.equal(staleApproval.response.status, 409);
+});
+
 test("menu filters exclude dishes outside requested constraints", async () => {
   const { body } = await createEvalToken({ diet: "veg", allergens: ["peanut"], city: "Bengaluru" });
   const response = await fetch(
@@ -203,6 +253,31 @@ test("restaurant filters use the supplied catalog fields", async () => {
   assert.equal(response.status, 200);
   assert.ok(result.restaurants.length > 0);
   assert.ok(result.restaurants.every((restaurant) => restaurant.city === "Pune" && restaurant.is_open));
+});
+
+test("restaurant search and menus support Jain, spice, and normalized allergen filters", async () => {
+  const { body } = await createEvalToken({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const response = await fetch(
+    `${baseUrl}/api/restaurants?city=Bengaluru&jain_friendly=true&max_spice_level=2&exclude_allergens=peanut`,
+    { headers: { authorization: `Bearer ${body.token}` } },
+  );
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.ok(result.restaurants.some((restaurant) => restaurant.id === "R001"));
+
+  const menuResponse = await fetch(
+    `${baseUrl}/api/restaurants/R001/menu?jain_friendly=true&max_spice_level=2&exclude_allergens=peanut`,
+    { headers: { authorization: `Bearer ${body.token}` } },
+  );
+  const menu = await menuResponse.json();
+  assert.equal(menuResponse.status, 200);
+  assert.ok(menu.items.length > 0);
+  assert.ok(menu.items.every((dish) =>
+    dish.veg_type === "veg" &&
+    dish.jain_friendly &&
+    dish.spice_level <= 2 &&
+    !dish.allergens.some((allergen) => allergen.toLowerCase().includes("peanut"))
+  ));
 });
 
 test("evaluation token rejects invalid profiles", async () => {
@@ -310,9 +385,16 @@ test("cart totals are server-calculated and order confirmation is user-bound and
     confirmed: false,
   });
   assert.equal(declined.response.status, 400);
+  const missingBudgetAcceptance = await postJson("/api/orders/approve", tokenA, {
+    confirmationId: preview.body.confirmationId,
+    confirmed: true,
+  });
+  assert.equal(missingBudgetAcceptance.response.status, 400);
+  assert.match(missingBudgetAcceptance.body.error, /explicit budget acceptance/);
   const approval = await postJson("/api/orders/approve", tokenA, {
     confirmationId: preview.body.confirmationId,
     confirmed: true,
+    budgetAccepted: true,
   });
   assert.equal(approval.response.status, 200);
   const crossUser = await postJson("/api/orders", tokenB, {
@@ -331,6 +413,7 @@ test("cart totals are server-calculated and order confirmation is user-bound and
   });
   assert.equal(order.response.status, 201);
   assert.equal(order.body.status, "PLACED");
+  assert.equal(order.body.overBudget, true);
 
   const replay = await postJson("/api/orders", tokenA, {
     confirmationId: preview.body.confirmationId,
@@ -369,6 +452,16 @@ test("MCP Streamable HTTP endpoint requires a token and exposes all eight tools"
       ],
     );
     assert.ok(result.tools.every((tool) => tool.inputSchema && tool.outputSchema));
+    const filteredSearch = await client.callTool({
+      name: "search_restaurants",
+      arguments: {
+        city: "Bengaluru",
+        jain_friendly: true,
+        max_spice_level: 2,
+        exclude_allergens: ["peanut"],
+      },
+    });
+    assert.ok(filteredSearch.structuredContent.data.restaurants.some((restaurant) => restaurant.id === "R001"));
     const menu = await client.callTool({ name: "get_menu", arguments: { restaurant_id: "R001" } });
     assert.equal(menu.isError, undefined);
     const search = await client.callTool({
@@ -435,17 +528,43 @@ test("Genie places an order through MCP only after explicit chat confirmation", 
   let geminiCalls = 0;
   process.env.GEMINI_API_KEY = "test-key";
   globalThis.fetch = async (url, options) => {
-    if (String(url).includes("generativelanguage.googleapis.com")) {
+    const requestUrl = url instanceof Request ? url.url : String(url);
+    if (requestUrl.includes("generativelanguage.googleapis.com")) {
       geminiCalls += 1;
       if (geminiCalls === 1) {
-        return geminiSse([{
-          functionCall: {
-            name: "place_order",
-            args: { confirmation_id: preview.body.confirmationId },
+        return geminiSse([
+          { event_type: "interaction.created", interaction: { id: "interaction-1" } },
+          { event_type: "step.start", index: 0, step: { type: "thought" } },
+          { event_type: "step.delta", index: 0, delta: { type: "thought_signature", signature: "test-signature" } },
+          { event_type: "step.stop", index: 0 },
+          {
+            event_type: "step.start",
+            index: 1,
+            step: {
+              type: "function_call",
+              id: "call-1",
+              name: "place_order",
+              arguments: {},
+            },
           },
-        }]);
+          {
+            event_type: "step.delta",
+            index: 1,
+            delta: {
+              type: "arguments_delta",
+              arguments: JSON.stringify({ confirmation_id: preview.body.confirmationId }),
+            },
+          },
+          { event_type: "step.stop", index: 0 },
+          { event_type: "interaction.completed", interaction: { id: "interaction-1", status: "requires_action" } },
+        ]);
       }
-      return geminiSse([{ text: "Your order has been placed." }]);
+      return geminiSse([
+        { event_type: "step.start", index: 0, step: { type: "model_output" } },
+        { event_type: "step.delta", index: 0, delta: { type: "text", text: "Your order has been placed." } },
+        { event_type: "step.stop", index: 0 },
+        { event_type: "interaction.completed", interaction: { id: "interaction-2", status: "completed" } },
+      ]);
     }
     return originalFetch(url, options);
   };
@@ -488,6 +607,57 @@ test("chat endpoint reports missing AI configuration explicitly", async () => {
     assert.equal(response.status, 503);
     assert.match(result.error, /GEMINI_API_KEY/);
   } finally {
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  }
+});
+
+test("chat quota errors stop after one SDK request and stream safely", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const apiKey = "test-secret-api-key";
+  const logs = [];
+  let geminiRequests = 0;
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  process.env.GEMINI_API_KEY = apiKey;
+  globalThis.fetch = async (url, options) => {
+    const requestUrl = url instanceof Request ? url.url : String(url);
+    if (requestUrl.includes("generativelanguage.googleapis.com")) {
+      geminiRequests += 1;
+      return new Response(JSON.stringify({
+        error: {
+          code: 429,
+          status: "RESOURCE_EXHAUSTED",
+          message: `Gemini quota exhausted; credential ${apiKey}`,
+        },
+      }), { status: 429, headers: { "content-type": "application/json" } });
+    }
+    return originalFetch(url, options);
+  };
+
+  try {
+    const { body } = await createEvalToken({ diet: "veg", allergens: [], city: "Bengaluru" });
+    const response = await globalThis.fetch(`${baseUrl}/api/chat/stream`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${body.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ message: "Find dinner", history: [] }),
+    });
+    const stream = await response.text();
+    const capturedLogs = JSON.stringify(logs);
+
+    assert.equal(response.status, 200);
+    assert.match(stream, /event: progress/);
+    assert.match(stream, /event: error/);
+    assert.match(stream, /request quota is exhausted or rate-limited/);
+    assert.equal(geminiRequests, 1);
+    assert.doesNotMatch(stream, new RegExp(apiKey));
+    assert.match(capturedLogs, /Gemini request failed/);
+    assert.doesNotMatch(capturedLogs, new RegExp(apiKey));
+  } finally {
+    globalThis.fetch = originalFetch;
     if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = originalKey;
   }

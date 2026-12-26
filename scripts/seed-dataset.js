@@ -9,9 +9,16 @@ const [restaurants, dishes] = await Promise.all([
   readFile(path.join(rootDirectory, "restaurants.json"), "utf8").then(JSON.parse),
   readFile(path.join(rootDirectory, "dishes.json"), "utf8").then(JSON.parse),
 ]);
+const expectedRestaurantCount = 120;
+const expectedDishCount = 3000;
 
 if (!Array.isArray(restaurants) || !Array.isArray(dishes)) {
   throw new Error("restaurants.json and dishes.json must contain JSON arrays");
+}
+if (restaurants.length !== expectedRestaurantCount || dishes.length !== expectedDishCount) {
+  throw new Error(
+    `Expected ${expectedRestaurantCount} restaurants and ${expectedDishCount} dishes; found ${restaurants.length} and ${dishes.length}.`,
+  );
 }
 const restaurantIds = new Set(restaurants.map(({ id }) => id));
 if (restaurantIds.size !== restaurants.length || restaurants.some(({ id }) => !id)) {
@@ -48,8 +55,28 @@ try {
       { ordered: true },
     ),
   ]);
+  const [restaurantCount, dishCount, storedRestaurantIds, storedDishIds] = await Promise.all([
+    database.collection("restaurants").countDocuments(),
+    database.collection("dishes").countDocuments(),
+    database.collection("restaurants").distinct("id"),
+    database.collection("dishes").distinct("id"),
+  ]);
+  const invalidDishReferences = await database.collection("dishes").countDocuments({
+    restaurant_id: { $nin: storedRestaurantIds },
+  });
+  if (
+    restaurantCount !== expectedRestaurantCount ||
+    dishCount !== expectedDishCount ||
+    storedRestaurantIds.length !== restaurantCount ||
+    storedDishIds.length !== dishCount ||
+    invalidDishReferences !== 0
+  ) {
+    throw new Error(
+      `Seed verification failed: ${restaurantCount} restaurants, ${dishCount} dishes, ${invalidDishReferences} invalid dish references.`,
+    );
+  }
   console.log(
-    `Seeded ${restaurantResult.upsertedCount} new restaurants and ${dishResult.upsertedCount} new dishes; existing IDs were updated.`,
+    `Verified catalog: ${restaurantCount} restaurants and ${dishCount} dishes (${restaurantResult.upsertedCount} and ${dishResult.upsertedCount} newly inserted); all dish references are valid.`,
   );
 } finally {
   await client.close();

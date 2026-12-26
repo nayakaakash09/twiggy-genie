@@ -21,6 +21,7 @@ function getCartFingerprint(cart) {
       restaurantId: cart.restaurant.id,
       items: cart.items.map(({ dishId, quantity, unitPrice }) => ({ dishId, quantity, unitPrice })),
       total: cart.total,
+      budget: cart.budget,
       address: cart.address,
     }))
     .digest("hex");
@@ -237,10 +238,13 @@ export class Commerce {
     return {
       confirmationId: confirmation._id,
       expiresAt: confirmation.expiresAt.toISOString(),
+      total: confirmation.preview.total,
+      budget: confirmation.preview.budget,
+      overBudget: confirmation.preview.overBudget,
     };
   }
 
-  async approveOrder(user, confirmationId) {
+  async approveOrder(user, confirmationId, { budgetAccepted = false } = {}) {
     if (typeof confirmationId !== "string") {
       throw httpError(400, "confirmationId is required");
     }
@@ -254,6 +258,9 @@ export class Commerce {
 
     const cart = await this.viewCart(user);
     if (!cart.items.length) throw httpError(400, "Cannot approve an empty cart");
+    if (cart.overBudget && budgetAccepted !== true) {
+      throw httpError(400, "Order exceeds the budget; explicit budget acceptance is required");
+    }
     const address = this.resolveDeliveryAddress(user, cart.restaurant);
     if (getCartFingerprint({ ...cart, address }) !== confirmation.fingerprint) {
       throw httpError(409, "Cart or delivery address changed; preview the order again");
@@ -262,7 +269,7 @@ export class Commerce {
     const approvalId = randomBytes(32).toString("base64url");
     const result = await this.confirmations.updateOne(
       { _id: confirmationId, userId: user.id, used: false, expiresAt: { $gt: new Date() } },
-      { $set: { approvalId, approvedAt: new Date() } },
+      { $set: { approvalId, approvedAt: new Date(), budgetAccepted: cart.overBudget } },
     );
     if (result.modifiedCount !== 1) throw httpError(409, "Order preview is no longer available");
     return { confirmationId, approvalId };
@@ -279,6 +286,9 @@ export class Commerce {
     if (confirmation.userId !== user.id) throw httpError(403, "Confirmation belongs to another user");
     if (confirmation.approvalId !== approvalId) {
       throw httpError(400, "Valid explicit approval is required for this order preview");
+    }
+    if (confirmation.preview.overBudget && confirmation.budgetAccepted !== true) {
+      throw httpError(400, "Order exceeds the budget; explicit budget acceptance is required");
     }
 
     const cart = await this.viewCart(user);
@@ -312,6 +322,7 @@ export class Commerce {
       items: cart.items.map((item) => ({ ...item })),
       subtotal: cart.total,
       total: cart.total,
+      overBudget: confirmation.preview.overBudget,
       address: confirmation.preview.address,
       etaMinutes: confirmation.preview.etaMinutes,
       status: ORDER_STATUSES[0],
