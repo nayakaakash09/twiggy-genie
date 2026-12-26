@@ -1,25 +1,26 @@
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import { connectToMongo } from "./config/mongodb.js";
 import { Commerce } from "./commerce.js";
 import { createToolHandlers, handleMcpHttpRequest } from "./mcp.js";
-import { streamAgentResponse } from "./agent.js";
+import { connectAgentMcpClient, streamAgentResponse } from "./agent.js";
 import { dishMatchesProfile, normalizeAllergen, normalizeDiet } from "./preferences.js";
 
 const rootDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const validDiets = new Set(["veg", "nonveg", "jain"]);
 
-async function loadCatalog() {
+async function loadCatalog(database) {
   const [restaurants, dishes] = await Promise.all([
-    readFile(path.join(rootDirectory, "restaurants.json"), "utf8").then(JSON.parse),
-    readFile(path.join(rootDirectory, "dishes.json"), "utf8").then(JSON.parse),
+    database.collection("restaurants").find({}).toArray(),
+    database.collection("dishes").find({}).toArray(),
   ]);
-
-  if (!Array.isArray(restaurants) || !Array.isArray(dishes)) {
-    throw new Error("restaurants.json and dishes.json must contain JSON arrays");
+  if (restaurants.length === 0 || dishes.length === 0) {
+    throw new Error("MongoDB catalog is empty. Run `npm run seed` to import restaurants and dishes.");
   }
+  restaurants.forEach((restaurant) => delete restaurant._id);
+  dishes.forEach((dish) => delete dish._id);
 
   const restaurantIds = new Set();
   for (const restaurant of restaurants) {
@@ -79,23 +80,40 @@ function verifyPassword(password, storedHash) {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-export async function createApp() {
-  const catalog = await loadCatalog();
-  const usersByToken = new Map();
-  const usersByEmail = new Map();
-  const pendingConfirmations = new Map();
+export async function createApp({
+  database: suppliedDatabase,
+  mongoUri,
+  databaseName,
+} = {}) {
+  const connection = suppliedDatabase ? null : await connectToMongo({ uri: mongoUri, databaseName });
+  const database = suppliedDatabase ?? connection.database;
+  let catalog;
+  try {
+    catalog = await loadCatalog(database);
+  } catch (error) {
+    if (connection) await connection.client.close();
+    throw error;
+  }
+  const users = database.collection("users");
+  const authTokens = database.collection("auth_tokens");
   const restaurantsById = new Map(catalog.restaurants.map((item) => [item.id, item]));
   const dishesByRestaurant = new Map();
-  const commerce = new Commerce(catalog);
+  const commerce = new Commerce({ ...catalog, database });
   const toolHandlers = createToolHandlers({ catalog, commerce });
 
-  function issueToken(user) {
+  async function issueToken(user) {
     const token = randomBytes(32).toString("base64url");
-    usersByToken.set(token, user);
+    const now = new Date();
+    await authTokens.insertOne({
+      tokenHash: createHash("sha256").update(token).digest("hex"),
+      userId: user.id,
+      createdAt: now,
+      expiresAt: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+    });
     return token;
   }
 
-  function createUser(profile, credentials = {}) {
+  async function createUser(profile, credentials = {}) {
     const user = {
       id: randomUUID(),
       ...(typeof profile.name === "string" ? { name: profile.name.trim() } : {}),
@@ -107,8 +125,20 @@ export async function createApp() {
       ...(profile.budget === undefined ? {} : { budget: profile.budget }),
       ...(credentials.passwordHash ? { passwordHash: credentials.passwordHash } : {}),
     };
-    if (user.email) usersByEmail.set(user.email, user);
+    await users.insertOne({ _id: user.id, ...user });
     return user;
+  }
+
+  async function findUserByToken(token) {
+    const tokenRecord = await authTokens.findOne({
+      tokenHash: createHash("sha256").update(token).digest("hex"),
+      expiresAt: { $gt: new Date() },
+    });
+    if (!tokenRecord) return undefined;
+    const document = await users.findOne({ _id: tokenRecord.userId });
+    if (!document) return undefined;
+    const { _id, ...user } = document;
+    return { ...user, id: _id };
   }
 
   function validateProfile(profile) {
@@ -163,21 +193,33 @@ export async function createApp() {
 
   const app = express();
   app.use(express.json({ limit: "32kb" }));
+  const productionFrontend = path.join(rootDirectory, "frontend", "dist");
+  app.use(express.static(productionFrontend));
   app.use(express.static(path.join(rootDirectory, "public")));
 
-  app.get("/api/health", (_request, response) => {
-    response.json({ status: "ok" });
+  app.get("/api/health", async (_request, response, next) => {
+    try {
+      await database.command({ ping: 1 });
+      response.json({ status: "ok", database: "connected" });
+    } catch (error) {
+      next(error);
+    }
   });
 
-  app.post("/api/eval/token", (request, response) => {
+  app.post("/api/eval/token", async (request, response, next) => {
     const profile = request.body;
     const validationError = validateProfile(profile);
     if (validationError) return response.status(400).json({ error: validationError });
 
-    return response.status(201).json({ token: issueToken(createUser(profile)) });
+    try {
+      const user = await createUser(profile);
+      return response.status(201).json({ token: await issueToken(user) });
+    } catch (error) {
+      next(error);
+    }
   });
 
-  app.post("/api/auth/signup", (request, response) => {
+  app.post("/api/auth/signup", async (request, response, next) => {
     const { email, password, ...profile } = request.body ?? {};
     const validationError = validateProfile(profile);
     if (validationError) return response.status(400).json({ error: validationError });
@@ -188,27 +230,37 @@ export async function createApp() {
       return response.status(400).json({ error: "password must be between 8 and 200 characters" });
     }
     const normalizedEmail = email.trim().toLowerCase();
-    if (usersByEmail.has(normalizedEmail)) return response.status(409).json({ error: "Email is already registered" });
 
     const salt = randomBytes(16);
     const passwordHash = `${salt.toString("hex")}:${scryptSync(password, salt, 64).toString("hex")}`;
-    const user = createUser(profile, { email: normalizedEmail, passwordHash });
-    return response.status(201).json({ token: issueToken(user), profile: publicProfile(user) });
+    try {
+      const user = await createUser(profile, { email: normalizedEmail, passwordHash });
+      return response.status(201).json({ token: await issueToken(user), profile: publicProfile(user) });
+    } catch (error) {
+      if (error.code === 11000) return response.status(409).json({ error: "Email is already registered" });
+      next(error);
+    }
   });
 
-  app.post("/api/auth/login", (request, response) => {
+  app.post("/api/auth/login", async (request, response, next) => {
     const { email, password } = request.body ?? {};
     if (typeof email !== "string" || typeof password !== "string") {
       return response.status(400).json({ error: "email and password are required" });
     }
-    const user = usersByEmail.get(email.trim().toLowerCase());
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      return response.status(401).json({ error: "Email or password is incorrect" });
+    try {
+      const document = await users.findOne({ email: email.trim().toLowerCase() });
+      if (!document || !verifyPassword(password, document.passwordHash)) {
+        return response.status(401).json({ error: "Email or password is incorrect" });
+      }
+      const { _id, ...userFields } = document;
+      const user = { ...userFields, id: _id };
+      return response.json({ token: await issueToken(user), profile: publicProfile(user) });
+    } catch (error) {
+      next(error);
     }
-    return response.json({ token: issueToken(user), profile: publicProfile(user) });
   });
 
-  app.use("/api", (request, response, next) => {
+  app.use("/api", async (request, response, next) => {
     if (
       request.path === "/health" ||
       request.path === "/eval/token" ||
@@ -217,10 +269,14 @@ export async function createApp() {
     ) return next();
     const authorization = request.get("authorization") ?? "";
     const match = /^Bearer ([A-Za-z0-9_-]+)$/.exec(authorization);
-    const profile = match ? usersByToken.get(match[1]) : undefined;
-    if (!profile) return response.status(401).json({ error: "Valid Bearer token required" });
-    request.userProfile = profile;
-    next();
+    try {
+      const profile = match ? await findUserByToken(match[1]) : undefined;
+      if (!profile) return response.status(401).json({ error: "Valid Bearer token required" });
+      request.userProfile = profile;
+      next();
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.get("/api/profile", (request, response) => {
@@ -241,18 +297,10 @@ export async function createApp() {
       return response.status(404).json({ error: "Tool not found" });
     }
     if (request.params.toolName === "place_order") {
-      return response.status(403).json({ error: "Place orders through the Genie chat after explicit confirmation" });
+      return response.status(403).json({ error: "Use the authenticated order approval flow before placing an order" });
     }
     try {
       const result = await handler(request.userProfile, request.body ?? {});
-      if (request.params.toolName === "preview_order") {
-        pendingConfirmations.set(request.userProfile.id, {
-          confirmationId: result.confirmationId,
-          createdAt: Date.now(),
-        });
-      } else if (request.params.toolName === "add_to_cart") {
-        pendingConfirmations.delete(request.userProfile.id);
-      }
       response.json(result);
     } catch (error) {
       next(error);
@@ -285,23 +333,31 @@ export async function createApp() {
       "x-accel-buffering": "no",
     });
     response.flushHeaders();
+    const token = /^Bearer ([A-Za-z0-9_-]+)$/.exec(request.get("authorization") ?? "")?.[1];
+    let mcpClient;
     try {
+      mcpClient = await connectAgentMcpClient({
+        endpoint: `${request.protocol}://${request.get("host")}/mcp`,
+        token,
+      });
       await streamAgentResponse({
         response,
         user: request.userProfile,
         message: message.trim(),
         history,
-        toolHandlers,
-        pendingConfirmations,
+        mcpClient,
+        commerce,
       });
       response.end();
     } catch (error) {
       response.write(`event: error\ndata: ${JSON.stringify({ error: error.message })}\n\n`);
       response.end();
+    } finally {
+      if (mcpClient) await mcpClient.close();
     }
   });
 
-  app.put("/api/profile", (request, response) => {
+  app.put("/api/profile", async (request, response, next) => {
     const profile = request.body ?? {};
     const merged = {
       diet: profile.diet ?? request.userProfile.diet,
@@ -321,7 +377,19 @@ export async function createApp() {
     if (validationError) return response.status(400).json({ error: validationError });
     Object.assign(request.userProfile, merged);
     if (profile.budget === null) delete request.userProfile.budget;
-    response.json(publicProfile(request.userProfile));
+    try {
+      const { id, ...userFields } = request.userProfile;
+      await users.updateOne(
+        { _id: id },
+        {
+          $set: userFields,
+          ...(profile.budget === null ? { $unset: { budget: "" } } : {}),
+        },
+      );
+      response.json(publicProfile(request.userProfile));
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.get("/api/restaurants", (request, response, next) => {
@@ -403,56 +471,60 @@ export async function createApp() {
     }
   });
 
-  app.get("/api/cart", (request, response) => {
-    response.json(commerce.viewCart(request.userProfile));
+  app.get("/api/cart", async (request, response, next) => {
+    try {
+      response.json(await commerce.viewCart(request.userProfile));
+    } catch (error) {
+      next(error);
+    }
   });
 
-  app.post("/api/cart/items", (request, response, next) => {
+  app.post("/api/cart/items", async (request, response, next) => {
     try {
-      response.status(201).json(commerce.addToCart(
+      response.status(201).json(await commerce.addToCart(
         request.userProfile,
         request.body?.dishId,
         request.body?.quantity ?? 1,
       ));
-      pendingConfirmations.delete(request.userProfile.id);
     } catch (error) {
       next(error);
     }
   });
 
-  app.put("/api/cart/items/:dishId", (request, response, next) => {
+  app.put("/api/cart/items/:dishId", async (request, response, next) => {
     try {
-      response.json(commerce.updateCartItem(
+      response.json(await commerce.updateCartItem(
         request.userProfile,
         request.params.dishId,
         request.body?.quantity,
       ));
-      pendingConfirmations.delete(request.userProfile.id);
     } catch (error) {
       next(error);
     }
   });
 
-  app.delete("/api/cart/items/:dishId", (request, response, next) => {
+  app.delete("/api/cart/items/:dishId", async (request, response, next) => {
     try {
-      response.json(commerce.removeCartItem(request.userProfile, request.params.dishId));
-      pendingConfirmations.delete(request.userProfile.id);
+      response.json(await commerce.removeCartItem(request.userProfile, request.params.dishId));
     } catch (error) {
       next(error);
     }
   });
 
-  app.post("/api/orders/preview", (request, response, next) => {
+  app.post("/api/orders/preview", async (request, response, next) => {
     try {
-      response.json(commerce.previewOrder(request.userProfile));
+      response.json(await commerce.previewOrder(request.userProfile));
     } catch (error) {
       next(error);
     }
   });
 
-  app.post("/api/orders", (request, response, next) => {
+  app.post("/api/orders/approve", async (request, response, next) => {
     try {
-      response.status(201).json(commerce.placeOrder(
+      if (request.body?.confirmed !== true) {
+        return response.status(400).json({ error: "confirmed must be true after explicit user approval" });
+      }
+      response.json(await commerce.approveOrder(
         request.userProfile,
         request.body?.confirmationId,
       ));
@@ -461,28 +533,44 @@ export async function createApp() {
     }
   });
 
-  app.get("/api/orders/:orderId", (request, response, next) => {
+  app.post("/api/orders", async (request, response, next) => {
     try {
-      response.json(commerce.getOrder(request.userProfile, request.params.orderId));
+      response.status(201).json(await commerce.placeOrder(
+        request.userProfile,
+        request.body?.confirmationId,
+        request.body?.approvalId,
+      ));
     } catch (error) {
       next(error);
     }
   });
 
-  app.post("/api/orders/:orderId/cancel", (request, response, next) => {
+  app.get("/api/orders/:orderId", async (request, response, next) => {
     try {
-      response.json(commerce.cancelOrder(request.userProfile, request.params.orderId));
+      response.json(await commerce.getOrder(request.userProfile, request.params.orderId));
     } catch (error) {
       next(error);
     }
   });
 
-  app.all("/mcp", (request, response, next) => {
+  app.post("/api/orders/:orderId/cancel", async (request, response, next) => {
+    try {
+      response.json(await commerce.cancelOrder(request.userProfile, request.params.orderId));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.all("/mcp", async (request, response, next) => {
     const authorization = request.get("authorization") ?? "";
     const match = /^Bearer ([A-Za-z0-9_-]+)$/.exec(authorization);
-    const user = match ? usersByToken.get(match[1]) : undefined;
-    if (!user) return response.status(401).json({ error: "Valid Bearer token required" });
-    handleMcpHttpRequest({ request, response, user, catalog, commerce }).catch(next);
+    try {
+      const user = match ? await findUserByToken(match[1]) : undefined;
+      if (!user) return response.status(401).json({ error: "Valid Bearer token required" });
+      await handleMcpHttpRequest({ request, response, user, catalog, commerce });
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.use((error, _request, response, _next) => {
@@ -492,5 +580,9 @@ export async function createApp() {
     response.status(status).json({ error: status === 500 ? "Internal server error" : error.message });
   });
 
+  app.locals.database = database;
+  app.locals.close = async () => {
+    if (connection) await connection.client.close();
+  };
   return app;
 }

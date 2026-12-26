@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { dishMatchesProfile } from "./preferences.js";
 
 const ORDER_STATUSES = [
   "PLACED",
@@ -36,12 +37,20 @@ function haversineDistanceKm(from, to) {
 }
 
 export class Commerce {
-  constructor({ restaurants, dishes, orderStageIntervalMs = 30_000, confirmationTtlMs = 5 * 60_000 }) {
+  constructor({
+    database,
+    restaurants,
+    dishes,
+    orderStageIntervalMs = 30_000,
+    confirmationTtlMs = 5 * 60_000,
+  }) {
+    if (!database) throw new Error("Commerce requires a connected MongoDB database");
+    this.database = database;
+    this.carts = database.collection("carts");
+    this.confirmations = database.collection("confirmations");
+    this.orders = database.collection("orders");
     this.restaurantsById = new Map(restaurants.map((restaurant) => [restaurant.id, restaurant]));
     this.dishesById = new Map(dishes.map((dish) => [dish.id, dish]));
-    this.cartsByUser = new Map();
-    this.ordersById = new Map();
-    this.confirmationsById = new Map();
     this.orderStageIntervalMs = orderStageIntervalMs;
     this.confirmationTtlMs = confirmationTtlMs;
     this.cityCenters = new Map();
@@ -61,13 +70,30 @@ export class Commerce {
     }
   }
 
-  getCartItems(userId) {
-    if (!this.cartsByUser.has(userId)) this.cartsByUser.set(userId, new Map());
-    return this.cartsByUser.get(userId);
+  async getCartItems(userId) {
+    const cart = await this.carts.findOne({ userId });
+    return new Map((cart?.items ?? []).map(({ dishId, quantity }) => [dishId, quantity]));
   }
 
-  viewCart(user) {
-    const cartItems = this.getCartItems(user.id);
+  async saveCart(userId, items) {
+    const entries = [...items].map(([dishId, quantity]) => ({ dishId, quantity }));
+    if (entries.length === 0) {
+      await this.carts.deleteOne({ userId });
+    } else {
+      await this.carts.updateOne(
+        { userId },
+        { $set: { items: entries, updatedAt: new Date() } },
+        { upsert: true },
+      );
+    }
+    await this.confirmations.updateMany(
+      { userId, used: false },
+      { $unset: { approvalId: "", approvedAt: "" } },
+    );
+  }
+
+  async viewCart(user) {
+    const cartItems = await this.getCartItems(user.id);
     const items = [...cartItems.entries()].map(([dishId, quantity]) => {
       const dish = this.dishesById.get(dishId);
       return {
@@ -96,7 +122,7 @@ export class Commerce {
     };
   }
 
-  addToCart(user, dishId, quantity = 1) {
+  async addToCart(user, dishId, quantity = 1) {
     if (typeof dishId !== "string" || !this.dishesById.has(dishId)) {
       throw httpError(404, "Dish not found");
     }
@@ -104,7 +130,10 @@ export class Commerce {
       throw httpError(400, "quantity must be an integer between 1 and 99");
     }
     const dish = this.dishesById.get(dishId);
-    const cart = this.getCartItems(user.id);
+    if (!dishMatchesProfile(dish, user)) {
+      throw httpError(409, "Dish does not match the current dietary or allergen profile");
+    }
+    const cart = await this.getCartItems(user.id);
     const restaurantId = [...cart.keys()].map((id) => this.dishesById.get(id).restaurant_id)[0];
     if (restaurantId && restaurantId !== dish.restaurant_id) {
       throw httpError(409, "A cart can contain dishes from one restaurant at a time");
@@ -113,22 +142,25 @@ export class Commerce {
     const nextQuantity = (cart.get(dishId) ?? 0) + quantity;
     if (nextQuantity > 99) throw httpError(400, "A dish quantity cannot exceed 99");
     cart.set(dishId, nextQuantity);
+    await this.saveCart(user.id, cart);
     return this.viewCart(user);
   }
 
-  updateCartItem(user, dishId, quantity) {
+  async updateCartItem(user, dishId, quantity) {
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
       throw httpError(400, "quantity must be an integer between 1 and 99");
     }
-    const cart = this.getCartItems(user.id);
+    const cart = await this.getCartItems(user.id);
     if (!cart.has(dishId)) throw httpError(404, "Cart item not found");
     cart.set(dishId, quantity);
+    await this.saveCart(user.id, cart);
     return this.viewCart(user);
   }
 
-  removeCartItem(user, dishId) {
-    const cart = this.getCartItems(user.id);
+  async removeCartItem(user, dishId) {
+    const cart = await this.getCartItems(user.id);
     if (!cart.delete(dishId)) throw httpError(404, "Cart item not found");
+    await this.saveCart(user.id, cart);
     return this.viewCart(user);
   }
 
@@ -151,9 +183,12 @@ export class Commerce {
     };
   }
 
-  previewOrder(user) {
-    const cart = this.viewCart(user);
+  async previewOrder(user) {
+    const cart = await this.viewCart(user);
     if (cart.items.length === 0) throw httpError(400, "Cannot preview an empty cart");
+    if (cart.items.some((item) => !dishMatchesProfile(this.dishesById.get(item.dishId), user))) {
+      throw httpError(409, "Cart no longer matches the current dietary or allergen profile");
+    }
     if (!cart.restaurant.is_open) throw httpError(409, "Restaurant is closed and cannot accept orders");
 
     const address = this.resolveDeliveryAddress(user, cart.restaurant);
@@ -174,16 +209,14 @@ export class Commerce {
       prepMinutes,
       travelMinutes,
     };
-    const now = Date.now();
-    for (const [id, confirmation] of this.confirmationsById) {
-      if (confirmation.used || confirmation.expiresAt <= now) this.confirmationsById.delete(id);
-    }
-    const confirmationId = randomUUID();
-
-    this.confirmationsById.set(confirmationId, {
+    const now = new Date();
+    const confirmationId = randomBytes(32).toString("base64url");
+    await this.confirmations.insertOne({
+      _id: confirmationId,
       userId: user.id,
       fingerprint: getCartFingerprint({ ...cart, address }),
-      expiresAt: now + this.confirmationTtlMs,
+      createdAt: now,
+      expiresAt: new Date(now.getTime() + this.confirmationTtlMs),
       used: false,
       preview,
     });
@@ -191,29 +224,87 @@ export class Commerce {
     return {
       ...preview,
       confirmationId,
-      expiresAt: new Date(now + this.confirmationTtlMs).toISOString(),
+      expiresAt: new Date(now.getTime() + this.confirmationTtlMs).toISOString(),
     };
   }
 
-  placeOrder(user, confirmationId) {
-    if (typeof confirmationId !== "string") throw httpError(400, "confirmationId is required");
-    const confirmation = this.confirmationsById.get(confirmationId);
-    if (!confirmation || confirmation.used) throw httpError(400, "Invalid or already used confirmation");
-    if (confirmation.userId !== user.id) throw httpError(403, "Confirmation belongs to another user");
-    if (confirmation.expiresAt <= Date.now()) {
-      this.confirmationsById.delete(confirmationId);
-      throw httpError(400, "Confirmation has expired; preview the order again");
+  async getLatestConfirmation(user) {
+    const confirmation = await this.confirmations.findOne(
+      { userId: user.id, used: false, expiresAt: { $gt: new Date() } },
+      { sort: { createdAt: -1 } },
+    );
+    if (!confirmation) return null;
+    return {
+      confirmationId: confirmation._id,
+      expiresAt: confirmation.expiresAt.toISOString(),
+    };
+  }
+
+  async approveOrder(user, confirmationId) {
+    if (typeof confirmationId !== "string") {
+      throw httpError(400, "confirmationId is required");
+    }
+    const confirmation = await this.confirmations.findOne({
+      _id: confirmationId,
+      userId: user.id,
+      used: false,
+      expiresAt: { $gt: new Date() },
+    });
+    if (!confirmation) throw httpError(400, "Invalid or expired order preview");
+
+    const cart = await this.viewCart(user);
+    if (!cart.items.length) throw httpError(400, "Cannot approve an empty cart");
+    const address = this.resolveDeliveryAddress(user, cart.restaurant);
+    if (getCartFingerprint({ ...cart, address }) !== confirmation.fingerprint) {
+      throw httpError(409, "Cart or delivery address changed; preview the order again");
     }
 
-    const cart = this.viewCart(user);
+    const approvalId = randomBytes(32).toString("base64url");
+    const result = await this.confirmations.updateOne(
+      { _id: confirmationId, userId: user.id, used: false, expiresAt: { $gt: new Date() } },
+      { $set: { approvalId, approvedAt: new Date() } },
+    );
+    if (result.modifiedCount !== 1) throw httpError(409, "Order preview is no longer available");
+    return { confirmationId, approvalId };
+  }
+
+  async placeOrder(user, confirmationId, approvalId) {
+    if (typeof confirmationId !== "string" || typeof approvalId !== "string") {
+      throw httpError(400, "A valid confirmationId and approvalId are required");
+    }
+    const confirmation = await this.confirmations.findOne({ _id: confirmationId });
+    if (!confirmation || confirmation.used || confirmation.expiresAt <= new Date()) {
+      throw httpError(400, "Invalid or expired order preview");
+    }
+    if (confirmation.userId !== user.id) throw httpError(403, "Confirmation belongs to another user");
+    if (confirmation.approvalId !== approvalId) {
+      throw httpError(400, "Valid explicit approval is required for this order preview");
+    }
+
+    const cart = await this.viewCart(user);
     if (cart.items.length === 0) throw httpError(400, "Cannot place an order from an empty cart");
+    if (cart.items.some((item) => !dishMatchesProfile(this.dishesById.get(item.dishId), user))) {
+      throw httpError(409, "Cart no longer matches the current dietary or allergen profile");
+    }
     if (!cart.restaurant.is_open) throw httpError(409, "Restaurant is closed and cannot accept orders");
     const address = this.resolveDeliveryAddress(user, cart.restaurant);
     if (getCartFingerprint({ ...cart, address }) !== confirmation.fingerprint) {
       throw httpError(409, "Cart or delivery address changed; preview the order again");
     }
 
-    confirmation.used = true;
+    const used = await this.confirmations.updateOne(
+      {
+        _id: confirmationId,
+        userId: user.id,
+        used: false,
+        expiresAt: { $gt: new Date() },
+        approvalId,
+      },
+      { $set: { used: true, usedAt: new Date() } },
+    );
+    if (used.modifiedCount !== 1) throw httpError(400, "Order approval was already used");
+
+    const now = new Date();
     const order = {
       id: randomUUID(),
       userId: user.id,
@@ -224,38 +315,48 @@ export class Commerce {
       address: confirmation.preview.address,
       etaMinutes: confirmation.preview.etaMinutes,
       status: ORDER_STATUSES[0],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
     };
-    this.ordersById.set(order.id, order);
-    this.getCartItems(user.id).clear();
+    await this.orders.insertOne({ _id: order.id, ...order, createdAt: now });
+    await this.carts.deleteOne({ userId: user.id });
     return order;
   }
 
-  getOrder(user, orderId) {
-    const order = this.ordersById.get(orderId);
-    if (!order || order.userId !== user.id) throw httpError(404, "Order not found");
+  async getOrder(user, orderId) {
+    const order = await this.orders.findOne({ _id: orderId, userId: user.id });
+    if (!order) throw httpError(404, "Order not found");
     const elapsed = Date.now() - Date.parse(order.createdAt);
     const statusIndex = Math.min(
       ORDER_STATUSES.length - 1,
       Math.floor(elapsed / this.orderStageIntervalMs),
     );
-    if (order.status !== "CANCELLED" && ORDER_STATUSES.indexOf(order.status) < statusIndex) {
-      order.status = ORDER_STATUSES[statusIndex];
+    const nextStatus = order.status !== "CANCELLED" && ORDER_STATUSES.indexOf(order.status) < statusIndex
+      ? ORDER_STATUSES[statusIndex]
+      : order.status;
+    if (nextStatus !== order.status) {
+      order.status = nextStatus;
       order.updatedAt = new Date().toISOString();
+      await this.orders.updateOne(
+        { _id: orderId, userId: user.id },
+        { $set: { status: order.status, updatedAt: order.updatedAt } },
+      );
     }
-    return { ...order };
+    return { ...order, _id: undefined, createdAt: new Date(order.createdAt).toISOString() };
   }
 
-  cancelOrder(user, orderId) {
-    const order = this.getOrder(user, orderId);
+  async cancelOrder(user, orderId) {
+    const order = await this.getOrder(user, orderId);
     if (!["PLACED", "ACCEPTED"].includes(order.status)) {
       throw httpError(409, `Order cannot be cancelled while ${order.status}`);
     }
-    const storedOrder = this.ordersById.get(orderId);
-    storedOrder.status = "CANCELLED";
-    storedOrder.updatedAt = new Date().toISOString();
-    return { ...storedOrder };
+    const updatedAt = new Date().toISOString();
+    const result = await this.orders.updateOne(
+      { _id: orderId, userId: user.id, status: { $in: ["PLACED", "ACCEPTED"] } },
+      { $set: { status: "CANCELLED", updatedAt } },
+    );
+    if (result.modifiedCount !== 1) throw httpError(409, "Order status changed; it can no longer be cancelled");
+    return { ...order, status: "CANCELLED", updatedAt };
   }
 }
 

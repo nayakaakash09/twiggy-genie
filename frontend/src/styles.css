@@ -1,0 +1,106 @@
+:root {
+  font-family: "DM Sans", system-ui, sans-serif;
+  color: #252c25;
+  background: #f8f6f1;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+body { min-width: 320px; margin: 0; background: #f8f6f1; }
+button, input, select { font: inherit; }
+h1, h2, h3, h4 { font-family: "Manrope", "DM Sans", sans-serif; letter-spacing: -.035em; }
+.btn-genie { border: 0; color: white; background: #237a52; font-weight: 700; }
+.btn-genie:hover, .btn-genie:focus { color: white; background: #175c3b; }
+.eyebrow { color: #237a52; font-size: .65rem; font-weight: 800; letter-spacing: .16em; }
+
+.auth-shell { display: grid; min-height: 100vh; place-items: center; padding: 24px; background: radial-gradient(ellipse at 15% 15%, #edf5e6 0, transparent 37%), radial-gradient(ellipse at 85% 80%, #f8e9dc 0, transparent 34%), #f8f6f1; }
+.auth-card { width: min(100%, 510px); padding: 34px; border: 1px solid #e9e7df; border-radius: 22px; background: #fffefa; }
+.brand-symbol { display: grid; width: 44px; height: 44px; place-items: center; margin-bottom: 28px; border-radius: 14px; color: white; background: #237a52; font-size: 25px; font-weight: 800; transform: rotate(-5deg); }
+.brand-symbol-small { width: 34px; height: 34px; margin: 0; border-radius: 11px; font-size: 19px; }
+.auth-card h1 { margin: 0 0 10px; font-size: clamp(2rem, 6vw, 2.6rem); font-weight: 800; line-height: 1.08; }
+.auth-card h1 span, .navbar-brand strong { color: #237a52; }
+.auth-tabs { margin: 24px 0 18px; }
+.auth-tabs .nav-link { flex: 1; color: #687068; }
+.auth-tabs .nav-link.active { color: #237a52; border-color: #dee2e6 #dee2e6 #fff; font-weight: 700; }
+.auth-card .form-label, .modal-content .form-label { margin: 0; color: #606a60; font-size: .8rem; font-weight: 600; }
+.auth-card .form-control, .auth-card .form-select, .modal-content .form-control, .modal-content .form-select { margin-top: 6px; }
+
+.app-shell { min-height: 100vh; }
+.topbar { min-height: 68px; border-bottom: 1px solid #e9e7df; background: #fffefa; }
+.navbar-brand { color: #252c25; font-weight: 750; }
+.profile-pill { padding: 8px 12px; border-radius: 999px; color: #175c3b; background: #e9f4ec; font-size: .75rem; font-weight: 700; }
+.workspace { display: grid; grid-template-columns: minmax(270px, .94fr) minmax(340px, 1.2fr) minmax(250px, .86fr); gap: 16px; max-width: 1600px; height: calc(100vh - 68px); min-height: 620px; padding: 20px; }
+.panel { min-width: 0; border: 1px solid #e9e7df; border-radius: 17px; background: #fffefa; box-shadow: 0 6px 25px #222f2409; }
+.discovery-panel, .cart-panel { display: flex; flex-direction: column; overflow: hidden; padding: 18px; }
+.panel-heading { display: flex; align-items: flex-start; justify-content: space-between; }
+.panel-heading h2, .chat-heading h2 { margin: 0; font-size: 1.05rem; font-weight: 750; }
+.sparkle { color: #e9894e; font-size: 1.5rem; }
+.small-label { display: block; color: #687068; font-size: .68rem; font-weight: 650; }
+.small-label .form-control, .small-label .form-select { margin-top: 4px; }
+.results-scroll, .cart-items { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.restaurant-card { display: flex; gap: 10px; align-items: center; padding: 12px 0; border-top: 1px solid #f0eee8; }
+.restaurant-art { display: grid; flex: 0 0 45px; height: 45px; place-items: center; border-radius: 13px; background: linear-gradient(140deg, #f8e4d7, #f4edcf); font-size: 1.3rem; }
+.restaurant-info { flex: 1; min-width: 0; }
+.restaurant-info h3, .cart-item h3 { margin: 0 0 3px; font-size: .83rem; font-weight: 750; }
+.restaurant-info p { margin: 0 0 2px; color: #788078; font-size: .67rem; }
+.restaurant-info .rating { color: #917343; }
+.menu-title { display: flex; align-items: center; gap: 9px; padding: 8px 0; border-top: 1px solid #e9e7df; }
+.menu-title h3 { flex: 1; font-size: .9rem; font-weight: 750; }
+.dish-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 11px 2px; border-top: 1px solid #f0eee8; }
+.dish-row h4 { margin: 0 0 4px; font-size: .75rem; font-weight: 750; }
+.dish-row p, .cart-item p { margin: 0; color: #788078; font-size: .65rem; }
+.empty-state { color: #788078; font-size: .78rem; line-height: 1.6; }
+.empty-icon { display: block; margin-bottom: 8px; font-size: 1.8rem; }
+
+.chat-panel { display: flex; flex-direction: column; overflow: hidden; }
+.chat-heading { display: flex; align-items: center; gap: 11px; padding: 16px; border-bottom: 1px solid #e9e7df; }
+.genie-avatar { display: grid; width: 40px; height: 40px; place-items: center; border-radius: 14px; color: white; background: #237a52; font-size: 1.3rem; }
+.chat-heading p { margin: 3px 0 0; color: #788078; font-size: .68rem; }
+.online-dot { width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: #65b77d; box-shadow: 0 0 0 4px #eaf5ea; }
+.chat-messages { flex: 1; padding: 18px; overflow: auto; }
+.chat-message { width: fit-content; max-width: 94%; margin: 0 0 12px; padding: 11px 13px; border-radius: 4px 14px 14px 14px; background: #f3f2ed; }
+.chat-message.user-message { margin-left: auto; border-radius: 14px 4px 14px 14px; color: white; background: #237a52; }
+.chat-message p { margin: 0; font-size: .78rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-activity { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; padding-top: 7px; border-top: 1px solid #e1e5dc; color: #667466; font-size: .66rem; }
+.tool-activity code { color: #237a52; }
+.tool-activity details { margin-top: 4px; }
+.tool-activity summary { cursor: pointer; }
+.tool-activity pre { max-width: 100%; margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .6rem; }
+.user-message .tool-activity { color: #e6f1e8; }
+.typing-indicator { color: #788078; font-size: .72rem; font-style: italic; }
+.chat-composer { display: flex; gap: 8px; padding: 10px 13px; border-top: 1px solid #e9e7df; }
+.chat-composer .form-control { border: 0; background: #f5f4ef; font-size: .8rem; }
+.send-button { width: 40px; font-size: 1.2rem; }
+.chat-note, .cart-footnote { margin: 0; padding: 0 12px 11px; color: #969b93; text-align: center; font-size: .62rem; }
+.count-pill { display: inline-grid; min-width: 22px; height: 22px; place-items: center; margin-left: 3px; border-radius: 50%; color: #237a52; background: #e9f4ec; font-size: .68rem; vertical-align: 2px; }
+.cart-icon { color: #b3cdb3; font-size: 1.5rem; }
+.cart-item { display: grid; grid-template-columns: 1fr auto; gap: 6px; padding: 12px 0; border-top: 1px solid #f0eee8; }
+.cart-item > strong { font-size: .75rem; }
+.quantity-controls { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; }
+.quantity-controls button { width: 24px; height: 24px; border: 1px solid #e9e7df; border-radius: 7px; background: white; }
+.quantity-controls .remove-item { width: auto; margin-left: auto; border: 0; color: #b54c3f; font-size: .65rem; }
+.cart-footer { padding-top: 12px; border-top: 1px solid #e9e7df; }
+.total-row, .preview-total { display: flex; justify-content: space-between; margin-bottom: 10px; font-size: .8rem; }
+.budget-warning { padding: 8px; border-radius: 8px; color: #8c4b26; background: #fff2e4; font-size: .68rem; }
+.preview-card { margin-top: 12px; padding: 12px; border: 1px solid #d5e7d8; border-radius: 13px; background: #f5faf3; }
+.preview-card h3 { font-size: .85rem; font-weight: 750; }
+.preview-card p { margin: 4px 0; color: #606b60; font-size: .7rem; }
+.preview-total { margin: 8px 0 4px; padding-top: 8px; border-top: 1px solid #dfe9dd; font-weight: 750; }
+.order-status-card { padding: 12px; border-radius: 12px; color: #175c3b; background: #e9f4ec; }
+.modal-backdrop-custom { position: fixed; z-index: 1050; inset: 0; display: flex; align-items: center; justify-content: center; overflow-y: auto; padding: 16px; background: #18251dcc; }
+.modal-backdrop-custom .modal-dialog { width: min(100%, 440px); margin: auto; }
+
+@media (max-width: 1120px) {
+  .workspace { grid-template-columns: minmax(270px, .95fr) minmax(340px, 1.05fr); height: auto; min-height: calc(100vh - 68px); }
+  .cart-panel { grid-column: 1 / -1; min-height: 320px; }
+  .discovery-panel { min-height: 520px; }
+  .chat-panel { min-height: 600px; }
+}
+@media (max-width: 720px) {
+  .workspace { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+  .discovery-panel { min-height: 420px; max-height: 640px; }
+  .chat-panel { min-height: 570px; }
+  .cart-panel { min-height: 330px; }
+  .auth-card { padding: 26px 21px; }
+  .topbar { min-height: 60px; }
+}

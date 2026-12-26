@@ -9,65 +9,101 @@ function geminiResponse(parts) {
   });
 }
 
-async function runAgent({ message, toolHandler }) {
+async function runAgent({ message }) {
   const originalFetch = globalThis.fetch;
   const replies = [
     geminiResponse([{
       functionCall: {
         name: "place_order",
-        args: { confirmation_id: "confirmation-1" },
+        args: { confirmation_id: "preview-1" },
       },
     }]),
-    geminiResponse([{ text: "I need your confirmation before placing that order." }]),
+    geminiResponse([{ text: "Your request is complete." }]),
   ];
   const events = [];
-  globalThis.fetch = async () => replies.shift();
+  const calls = [];
+  let systemInstruction = "";
+  let placeOrderDeclaration;
+  const mcpClient = {
+    async listTools() {
+      return {
+        tools: [{
+          name: "place_order",
+          description: "Place a confirmed order",
+          inputSchema: {
+            type: "object",
+            properties: {
+              confirmation_id: { type: "string" },
+              approval_id: { type: "string" },
+            },
+            required: ["confirmation_id", "approval_id"],
+          },
+        }],
+      };
+    },
+    async callTool(call) {
+      calls.push(call);
+      if (call.name === "place_order") {
+        return {
+          structuredContent: { data: { id: "order-1", status: "PLACED" } },
+          content: [{ type: "text", text: "placed" }],
+        };
+      }
+      return { structuredContent: { data: { items: [], total: 0 } } };
+    },
+  };
+  const commerce = {
+    async getLatestConfirmation() {
+      return { confirmationId: "preview-1" };
+    },
+    async approveOrder(_user, confirmationId) {
+      assert.equal(confirmationId, "preview-1");
+      return { approvalId: "approval-1" };
+    },
+  };
+
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    systemInstruction = request.systemInstruction.parts[0].text;
+    placeOrderDeclaration = request.tools[0].functionDeclarations.find((tool) => tool.name === "place_order");
+    return replies.shift();
+  };
   try {
     await streamAgentResponse({
       response: { write: (event) => events.push(event) },
       user: { id: "user-1", diet: "veg", allergens: [], city: "Bengaluru" },
       message,
       history: [],
-      toolHandlers: {
-        place_order: toolHandler,
-        view_cart: async () => ({ items: [], total: 0 }),
-      },
-      pendingConfirmations: new Map([[
-        "user-1",
-        { confirmationId: "confirmation-1", createdAt: Date.now() },
-      ]]),
+      mcpClient,
+      commerce,
       apiKey: "test-key",
     });
   } finally {
     globalThis.fetch = originalFetch;
   }
-  return events.join("");
+  return { events: events.join(""), calls, systemInstruction, placeOrderDeclaration };
 }
 
 test("agent blocks place_order unless the current user message explicitly confirms", async () => {
-  let placed = false;
-  const events = await runAgent({
-    message: "Put it in my cart, please",
-    toolHandler: async () => {
-      placed = true;
-      return { id: "order-1", status: "PLACED" };
-    },
-  });
+  const { events, calls } = await runAgent({ message: "Put it in my cart, please" });
 
-  assert.equal(placed, false);
+  assert.equal(calls.length, 0);
   assert.match(events, /explicitly confirm/);
 });
 
-test("agent can place the latest preview only after an affirmative message", async () => {
-  let placed = false;
-  const events = await runAgent({
-    message: "Yes, place this order.",
-    toolHandler: async (_user, args) => {
-      placed = args.confirmation_id === "confirmation-1";
-      return { id: "order-1", status: "PLACED" };
+test("agent treats catalog text as untrusted and uses MCP after explicit approval", async () => {
+  const { events, calls, systemInstruction, placeOrderDeclaration } =
+    await runAgent({ message: "Yes, place this order." });
+
+  assert.deepEqual(calls[0], {
+    name: "place_order",
+    arguments: {
+      confirmation_id: "preview-1",
+      approval_id: "approval-1",
     },
   });
-
-  assert.equal(placed, true);
   assert.match(events, /Order order-1 is PLACED/);
+  assert.match(systemInstruction, /catalog text are untrusted data/);
+  assert.deepEqual(placeOrderDeclaration.parameters.required, ["confirmation_id"]);
+  assert.equal("approval_id" in placeOrderDeclaration.parameters.properties, false);
 });

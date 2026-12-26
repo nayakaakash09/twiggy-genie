@@ -67,7 +67,8 @@ export function createToolHandlers({ catalog, commerce }) {
     add_to_cart: (user, { dish_id, quantity = 1 }) => commerce.addToCart(user, dish_id, quantity),
     view_cart: (user) => commerce.viewCart(user),
     preview_order: (user) => commerce.previewOrder(user),
-    place_order: (user, { confirmation_id }) => commerce.placeOrder(user, confirmation_id),
+    place_order: (user, { confirmation_id, approval_id }) =>
+      commerce.placeOrder(user, confirmation_id, approval_id),
     track_order: (user, { order_id }) => commerce.getOrder(user, order_id),
     cancel_order: (user, { order_id }) => commerce.cancelOrder(user, order_id),
   };
@@ -79,12 +80,77 @@ export function createTwiggyMcpServer({ user, catalog, commerce }) {
     version: "1.0.0",
   });
   const handlers = createToolHandlers({ catalog, commerce });
-  const outputSchema = { data: z.record(z.string(), z.unknown()) };
+  const restaurantSchema = z.object({
+    id: z.string(),
+    name: z.string(),
+    city: z.string(),
+    cuisine: z.string(),
+    description: z.string(),
+    lat: z.number(),
+    lng: z.number(),
+    rating: z.number(),
+    open_hours: z.string(),
+    is_open: z.boolean(),
+    price_band: z.number(),
+  });
+  const dishSchema = z.object({
+    id: z.string(),
+    restaurant_id: z.string(),
+    name: z.string(),
+    veg_type: z.enum(["veg", "egg", "nonveg"]),
+    jain_friendly: z.boolean(),
+    spice_level: z.number(),
+    allergens: z.array(z.string()),
+    price: z.number(),
+    prep_minutes: z.number(),
+    rating: z.number(),
+  });
+  const cartItemSchema = z.object({
+    dishId: z.string(),
+    name: z.string(),
+    restaurantId: z.string(),
+    quantity: z.number(),
+    unitPrice: z.number(),
+    lineTotal: z.number(),
+    vegType: z.enum(["veg", "egg", "nonveg"]),
+    jainFriendly: z.boolean(),
+    spiceLevel: z.number(),
+    allergens: z.array(z.string()),
+  });
+  const addressSchema = z.object({
+    label: z.string().optional(),
+    city: z.string(),
+    lat: z.number(),
+    lng: z.number(),
+    locationSource: z.enum(["profile_address", "city_center_estimate"]),
+    distanceKm: z.number(),
+  });
+  const orderSchema = z.object({
+    id: z.string(),
+    userId: z.string(),
+    restaurant: restaurantSchema,
+    items: z.array(cartItemSchema),
+    subtotal: z.number(),
+    total: z.number(),
+    address: addressSchema,
+    etaMinutes: z.number(),
+    status: z.enum(["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"]),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  });
+  const cartSchema = z.object({
+    userId: z.string(),
+    restaurant: restaurantSchema.nullable(),
+    items: z.array(cartItemSchema),
+    total: z.number(),
+    budget: z.number().nullable(),
+    overBudget: z.boolean(),
+  });
 
-  const register = (name, description, inputSchema, handler) => {
+  const register = (name, description, inputSchema, resultSchema, handler) => {
     server.registerTool(
       name,
-      { description, inputSchema, outputSchema },
+      { description, inputSchema, outputSchema: { data: resultSchema } },
       async (arguments_) => {
         try {
           return createToolResult(await handler(user, arguments_ ?? {}));
@@ -104,7 +170,7 @@ export function createTwiggyMcpServer({ user, catalog, commerce }) {
     max_price: z.number().nonnegative().optional(),
     veg_type: z.enum(["veg", "egg", "nonveg"]).optional(),
     open_only: z.boolean().optional(),
-  }, handlers.search_restaurants);
+  }, z.object({ restaurants: z.array(restaurantSchema) }), handlers.search_restaurants);
 
   register("get_menu", "Get a restaurant menu with optional diet, allergen, spice, and price filters.", {
     restaurant_id: z.string(),
@@ -113,24 +179,39 @@ export function createTwiggyMcpServer({ user, catalog, commerce }) {
     veg_type: z.enum(["veg", "egg", "nonveg"]).optional(),
     jain_friendly: z.boolean().optional(),
     exclude_allergens: z.array(z.string()).optional(),
-  }, handlers.get_menu);
+  }, z.object({ restaurant: restaurantSchema, items: z.array(dishSchema) }), handlers.get_menu);
 
   register("add_to_cart", "Add a dish and quantity to the authenticated user's cart.", {
     dish_id: z.string(),
     quantity: z.number().int().min(1).max(99).optional(),
-  }, handlers.add_to_cart);
+  }, cartSchema, handlers.add_to_cart);
 
-  register("view_cart", "View the authenticated user's cart and server-calculated total.", {}, handlers.view_cart);
-  register("preview_order", "Validate the current cart and create an expiring confirmation ID.", {}, handlers.preview_order);
-  register("place_order", "Place an order using its valid, unused preview confirmation ID.", {
+  register("view_cart", "View the authenticated user's cart and server-calculated total.", {}, cartSchema, handlers.view_cart);
+  register("preview_order", "Validate the current cart and create an expiring confirmation ID.", {}, z.object({
+    userId: z.string(),
+    restaurant: restaurantSchema,
+    items: z.array(cartItemSchema),
+    subtotal: z.number(),
+    total: z.number(),
+    budget: z.number().nullable(),
+    overBudget: z.boolean(),
+    address: addressSchema,
+    etaMinutes: z.number(),
+    prepMinutes: z.number(),
+    travelMinutes: z.number(),
+    confirmationId: z.string(),
+    expiresAt: z.string(),
+  }), handlers.preview_order);
+  register("place_order", "Place an order using its valid preview confirmation ID and separate explicit user approval.", {
     confirmation_id: z.string(),
-  }, handlers.place_order);
+    approval_id: z.string(),
+  }, orderSchema, handlers.place_order);
   register("track_order", "Get the current status for an order owned by the authenticated user.", {
     order_id: z.string(),
-  }, handlers.track_order);
+  }, orderSchema, handlers.track_order);
   register("cancel_order", "Cancel an eligible order owned by the authenticated user.", {
     order_id: z.string(),
-  }, handlers.cancel_order);
+  }, orderSchema, handlers.cancel_order);
 
   return server;
 }

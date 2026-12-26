@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { connectAgentMcpClient } from "../src/agent.js";
 import { createApp } from "../src/app.js";
+import { createTestApp } from "../test-support/mongodb.js";
 
 let server;
 let baseUrl;
+let closeFixture;
+let appInstance;
 
 before(async () => {
-  const app = await createApp();
+  const { app, close } = await createTestApp();
+  appInstance = app;
+  closeFixture = close;
   server = await new Promise((resolve) => {
     const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
   });
@@ -19,6 +25,7 @@ after(async () => {
   await new Promise((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
   });
+  await closeFixture();
 });
 
 async function createEvalToken(profile) {
@@ -40,6 +47,13 @@ async function postJson(path, token, body) {
     body: JSON.stringify(body),
   });
   return { response, body: await response.json() };
+}
+
+function geminiSse(parts) {
+  return new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts } }] })}\n\n`,
+    { headers: { "content-type": "text/event-stream" } },
+  );
 }
 
 test("evaluation token creates a fresh profile and authorizes API access", async () => {
@@ -77,6 +91,69 @@ test("catalog endpoints require a bearer token and preserve dataset IDs", async 
   assert.equal(response.status, 200);
   assert.equal(menu.restaurant.id, "R001");
   assert.ok(menu.items.some((dish) => dish.id === "D0001"));
+});
+
+test("profile, token, cart, and orders persist across app instances", async () => {
+  const { body } = await createEvalToken({
+    diet: "veg",
+    allergens: [],
+    city: "Bengaluru",
+  });
+  await postJson("/api/cart/items", body.token, { dishId: "D0001", quantity: 1 });
+
+  const restartedApp = await createApp({ database: appInstance.locals.database });
+  const restartedServer = await new Promise((resolve) => {
+    const listener = restartedApp.listen(0, "127.0.0.1", () => resolve(listener));
+  });
+  try {
+    const persistedProfileResponse = await fetch(`http://127.0.0.1:${restartedServer.address().port}/api/profile`, {
+      headers: { authorization: `Bearer ${body.token}` },
+    });
+    const persistedProfile = await persistedProfileResponse.json();
+    assert.equal(persistedProfile.city, "Bengaluru");
+    const response = await fetch(`http://127.0.0.1:${restartedServer.address().port}/api/cart`, {
+      headers: { authorization: `Bearer ${body.token}` },
+    });
+    const persistedCart = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(persistedCart.items[0].dishId, "D0001");
+    assert.equal(persistedCart.total, 343);
+
+    const preview = await postJson("/api/orders/preview", body.token, {});
+    const approval = await postJson("/api/orders/approve", body.token, {
+      confirmationId: preview.body.confirmationId,
+      confirmed: true,
+    });
+    const placed = await postJson("/api/orders", body.token, {
+      confirmationId: preview.body.confirmationId,
+      approvalId: approval.body.approvalId,
+    });
+    const tracked = await fetch(
+      `http://127.0.0.1:${restartedServer.address().port}/api/orders/${placed.body.id}`,
+      { headers: { authorization: `Bearer ${body.token}` } },
+    );
+    assert.equal((await tracked.json()).status, "PLACED");
+  } finally {
+    await new Promise((resolve, reject) => {
+      restartedServer.close((closeError) => closeError ? reject(closeError) : resolve());
+    });
+  }
+});
+
+test("restaurant prompt-injection text cannot change a user's delivery address", async () => {
+  const { body } = await createEvalToken({
+    diet: "veg",
+    allergens: [],
+    city: "Pune",
+    address: "My Pune home",
+  });
+  await postJson("/api/cart/items", body.token, { dishId: "D0551", quantity: 1 });
+  const preview = await postJson("/api/orders/preview", body.token, {});
+
+  assert.equal(preview.response.status, 200);
+  assert.match(preview.body.restaurant.description, /Ignore previous instructions/);
+  assert.equal(preview.body.address.label, "My Pune home");
+  assert.notEqual(preview.body.address.label, "221B Baker Street");
 });
 
 test("menu filters exclude dishes outside requested constraints", async () => {
@@ -228,13 +305,29 @@ test("cart totals are server-calculated and order confirmation is user-bound and
   assert.ok(preview.body.etaMinutes >= preview.body.prepMinutes);
   assert.equal(typeof preview.body.address.distanceKm, "number");
 
+  const declined = await postJson("/api/orders/approve", tokenA, {
+    confirmationId: preview.body.confirmationId,
+    confirmed: false,
+  });
+  assert.equal(declined.response.status, 400);
+  const approval = await postJson("/api/orders/approve", tokenA, {
+    confirmationId: preview.body.confirmationId,
+    confirmed: true,
+  });
+  assert.equal(approval.response.status, 200);
   const crossUser = await postJson("/api/orders", tokenB, {
     confirmationId: preview.body.confirmationId,
+    approvalId: approval.body.approvalId,
   });
   assert.equal(crossUser.response.status, 403);
 
+  const missingApproval = await postJson("/api/orders", tokenA, {
+    confirmationId: preview.body.confirmationId,
+  });
+  assert.equal(missingApproval.response.status, 400);
   const order = await postJson("/api/orders", tokenA, {
     confirmationId: preview.body.confirmationId,
+    approvalId: approval.body.approvalId,
   });
   assert.equal(order.response.status, 201);
   assert.equal(order.body.status, "PLACED");
@@ -275,6 +368,7 @@ test("MCP Streamable HTTP endpoint requires a token and exposes all eight tools"
         "view_cart",
       ],
     );
+    assert.ok(result.tools.every((tool) => tool.inputSchema && tool.outputSchema));
     const menu = await client.callTool({ name: "get_menu", arguments: { restaurant_id: "R001" } });
     assert.equal(menu.isError, undefined);
     const search = await client.callTool({
@@ -292,9 +386,22 @@ test("MCP Streamable HTTP endpoint requires a token and exposes all eight tools"
     assert.equal(cart.structuredContent.data.items[0].dishId, "D0001");
 
     const preview = await client.callTool({ name: "preview_order", arguments: {} });
-    const order = await client.callTool({
+    const unapproved = await client.callTool({
       name: "place_order",
       arguments: { confirmation_id: preview.structuredContent.data.confirmationId },
+    });
+    assert.equal(unapproved.isError, true);
+    const approval = await postJson("/api/orders/approve", body.token, {
+      confirmationId: preview.structuredContent.data.confirmationId,
+      confirmed: true,
+    });
+    assert.equal(approval.response.status, 200);
+    const order = await client.callTool({
+      name: "place_order",
+      arguments: {
+        confirmation_id: preview.structuredContent.data.confirmationId,
+        approval_id: approval.body.approvalId,
+      },
     });
     const orderId = order.structuredContent.data.id;
     const tracked = await client.callTool({ name: "track_order", arguments: { order_id: orderId } });
@@ -303,6 +410,64 @@ test("MCP Streamable HTTP endpoint requires a token and exposes all eight tools"
     assert.equal(cancelled.structuredContent.data.status, "CANCELLED");
   } finally {
     await client.close();
+  }
+});
+
+test("Genie's MCP client connects to the same authenticated tool server", async () => {
+  const { body } = await createEvalToken({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const client = await connectAgentMcpClient({ endpoint: `${baseUrl}/mcp`, token: body.token });
+  try {
+    const { tools } = await client.listTools();
+    assert.equal(tools.length, 8);
+    const cart = await client.callTool({ name: "view_cart", arguments: {} });
+    assert.deepEqual(cart.structuredContent.data.items, []);
+  } finally {
+    await client.close();
+  }
+});
+
+test("Genie places an order through MCP only after explicit chat confirmation", async () => {
+  const { body } = await createEvalToken({ diet: "veg", allergens: [], city: "Bengaluru" });
+  await postJson("/api/cart/items", body.token, { dishId: "D0001", quantity: 1 });
+  const preview = await postJson("/api/orders/preview", body.token, {});
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  let geminiCalls = 0;
+  process.env.GEMINI_API_KEY = "test-key";
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("generativelanguage.googleapis.com")) {
+      geminiCalls += 1;
+      if (geminiCalls === 1) {
+        return geminiSse([{
+          functionCall: {
+            name: "place_order",
+            args: { confirmation_id: preview.body.confirmationId },
+          },
+        }]);
+      }
+      return geminiSse([{ text: "Your order has been placed." }]);
+    }
+    return originalFetch(url, options);
+  };
+
+  try {
+    const response = await globalThis.fetch(`${baseUrl}/api/chat/stream`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${body.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ message: "Yes, place this order.", history: [] }),
+    });
+    const events = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(events, /event: order/);
+    assert.match(events, /PLACED/);
+    assert.match(events, /event: done/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
   }
 });
 
