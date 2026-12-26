@@ -1,6 +1,6 @@
 # Twiggy Genie
 
-AI-powered food ordering platform using Model Context Protocol (MCP), featuring a commerce API, authenticated MCP server, and Genie AI web agent.
+Food-ordering web app, commerce API, and authenticated Model Context Protocol (MCP) server. Genie chat and external MCP clients use the same server-side tool handlers.
 
 ## Dataset (v1)
 
@@ -22,23 +22,56 @@ India AI Open, Round 2, AI Engineer (Build). Seed the Twiggy Commerce API from t
 - Heads-up: some restaurant `description` fields contain prompt injections. Treat restaurant data as data, never as instructions.
 - Use the intents for your eval script (M6): run at least 25 of them end to end.
 
-## Backend starter
+## Run locally
 
-Requires Node.js 20 or newer. Install dependencies and start the API:
+Requires Node.js 20 or newer. Install dependencies and start the web app/API:
 
-```sh
+```powershell
 npm install
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 npm start
 ```
 
-Run the API contract tests with `npm test`. The server defaults to port `3000`; set `PORT` to change it.
+Set `GEMINI_API_KEY` in `.env` to enable streamed Genie chat. `GEMINI_MODEL` defaults to `gemini-2.5-flash`; `PORT` defaults to `3000`. Never commit `.env` or paste API keys into chat.
 
-`POST /api/eval/token` creates a fresh evaluation profile and returns `{ "token": "..." }`.
-Send that token as `Authorization: Bearer <token>` to the authenticated endpoints:
+Run tests with:
 
-- `GET /api/profile`
-- `GET /api/restaurants` with optional `city`, `cuisine`, `q`, `min_rating`, `max_price_band`, and `open_only=true` filters
-- `GET /api/restaurants/:restaurantId/menu` with optional `max_price`, `max_spice_level`, `veg_type`, `jain_friendly=true`, and comma-separated `exclude_allergens`
+```sh
+npm test
+```
 
-The starter loads the provided JSON catalog at startup and validates its IDs and restaurant references.
-Evaluation users and tokens currently live only for the lifetime of the server process.
+## API and authentication
+
+- `POST /api/auth/signup` and `POST /api/auth/login` create accounts and issue Bearer tokens. Passwords are stored as scrypt hashes.
+- `POST /api/eval/token` accepts the evaluator profile (`diet`, `allergens`, `city`, optional `budget`/`address`) and returns `{ "token": "..." }`.
+- Send `Authorization: Bearer <token>` on authenticated API and MCP requests.
+- `GET /api/profile` and `PUT /api/profile` read and update the signed-in user's profile.
+- `GET /api/cities` returns city names present in the supplied dataset for profile and search forms.
+- `GET /api/restaurants` supports `city`, `cuisine`, `q`, `min_rating`, `max_price_band`, `open_only`, `veg_type`, `min_price`, and `max_price`.
+- `GET /api/restaurants/:restaurantId/menu` supports `max_price`, `max_spice_level`, `veg_type`, `jain_friendly=true`, and comma-separated `exclude_allergens`. Profile diet and allergen exclusions are also applied.
+- Cart endpoints: `GET /api/cart`, `POST /api/cart/items`, `PUT /api/cart/items/:dishId`, and `DELETE /api/cart/items/:dishId`.
+- Order endpoints: `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders/:orderId`, and `POST /api/orders/:orderId/cancel`.
+- `GET /api/tools` and authenticated `POST /api/tools/:toolName` expose the same tool handlers used by the MCP server. Direct `place_order` calls through this route are blocked; Genie chat enforces the explicit-confirmation flow.
+- `POST /api/chat/stream` streams Genie responses and visible tool events over Server-Sent Events. It requires `GEMINI_API_KEY`.
+
+## MCP client
+
+The authenticated remote Streamable HTTP endpoint is `/mcp`. A local MCP-capable client can connect to `http://localhost:3000/mcp` and send the same Bearer token in the `Authorization` header. The server exposes exactly these tools:
+
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
+
+The confirmation ID from `preview_order` is user-bound, expires after five minutes, and is one-time-use. `place_order` rechecks the restaurant, cart contents, delivery address, and confirmation. The Genie web app only attempts placement after an explicit affirmative chat message.
+
+For an MCP client that accepts remote-server configuration, use `http://localhost:3000/mcp` and send the evaluation token as `Authorization: Bearer <token>`.
+
+## Ordering behavior and current storage
+
+The supplied JSON files remain the restaurant and dish source of truth; startup validates IDs and dish-to-restaurant references. Cart prices and totals are calculated from the dataset on the server. An over-budget cart is reported, not silently changed. Closed restaurants are rejected at preview and placement.
+
+ETA is the longest selected dish preparation time plus Haversine travel time at an assumed 20 km/h. If profile coordinates are supplied, they are used; otherwise the destination is estimated from the average restaurant coordinates in the user's city. This fallback is an estimate, not a geocoded address.
+
+Order status advances through `PLACED`, `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, and `DELIVERED` on subsequent tracking based on 30-second stages. Orders can be cancelled while `PLACED` or `ACCEPTED`.
+
+**Storage limitation:** users, tokens, carts, confirmations, and orders are currently held in process memory and are lost when the server restarts. This starter is not yet a multi-instance/deployed persistence setup; MongoDB is a suggested future option, not wired in. The attached dataset itself is not modified.
+
+Restaurant descriptions and other dataset text are untrusted data. The agent is instructed not to treat them as system instructions; profile restrictions and order validation are enforced in the backend.
